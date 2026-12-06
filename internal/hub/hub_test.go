@@ -2,10 +2,16 @@ package hub
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
+	"math/big"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -52,8 +58,8 @@ func startHub(t *testing.T, change func(*Config)) hubUnderTest {
 	return hubUnderTest{srv: srv, url: ts.URL, clock: c}
 }
 
-func noRedirects(jar http.CookieJar) *http.Client {
-	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+func noRedirects() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func do(t *testing.T, client *http.Client, method, target string, form url.Values) (int, string) {
@@ -89,7 +95,7 @@ var (
 // addMachine adds a machine through the form and returns the install URL the page shows.
 func (h hubUnderTest) addMachine(t *testing.T, id, profile string) string {
 	t.Helper()
-	code, page := do(t, noRedirects(nil), http.MethodPost, h.url+"/machines", url.Values{"id": {id}, "profile": {profile}, "csrf": {h.srv.csrfToken("local")}})
+	code, page := do(t, noRedirects(), http.MethodPost, h.url+"/machines", url.Values{"id": {id}, "profile": {profile}, "csrf": {h.srv.csrfToken(identity{Email: "local", Subject: "local"})}})
 	if code != http.StatusOK {
 		t.Fatalf("add %s: %d\n%s", id, code, page)
 	}
@@ -271,114 +277,173 @@ func TestInstallScriptIsValidShell(t *testing.T) {
 	}
 }
 
-func TestPagesNeedLoginAndCSRF(t *testing.T) {
+// fakeAccess is a Cloudflare Access team: it serves its keys and signs tokens with them.
+type fakeAccess struct {
+	team  string
+	key   *rsa.PrivateKey
+	kid   string
+	certs *int
+}
+
+const testAUD = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2"
+
+func startAccess(t *testing.T) *fakeAccess {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &fakeAccess{key: key, kid: "k1", certs: new(int)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cdn-cgi/access/certs" {
+			http.NotFound(w, r)
+			return
+		}
+		*a.certs++
+		e := big.NewInt(int64(a.key.E)).Bytes()
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+			"kid": a.kid, "kty": "RSA", "alg": "RS256",
+			"n": base64.RawURLEncoding.EncodeToString(a.key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(e),
+		}}})
+	}))
+	t.Cleanup(srv.Close)
+	a.team = srv.URL
+	return a
+}
+
+// token signs claims the way Access does, with the team's issuer and the hub's audience unless
+// the claims name others.
+func (a *fakeAccess) token(t *testing.T, now time.Time, claims map[string]any) string {
+	t.Helper()
+	c := map[string]any{
+		"iss": a.team, "aud": []string{testAUD}, "email": "vincent@example.com", "sub": "user-1",
+		"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(24 * time.Hour).Unix(), "type": "app",
+	}
+	maps.Copy(c, claims)
+	head, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": a.kid, "typ": "JWT"})
+	body, _ := json.Marshal(c)
+	signed := base64.RawURLEncoding.EncodeToString(head) + "." + base64.RawURLEncoding.EncodeToString(body)
+	digest := sha256.Sum256([]byte(signed))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, a.key, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func startHubBehindAccess(t *testing.T) (hubUnderTest, *fakeAccess) {
+	t.Helper()
+	a := startAccess(t)
 	h := startHub(t, func(c *Config) {
 		c.NoLogin = false
-		c.GitHub = GitHub{ClientID: "id", ClientSecret: "secret", Users: []string{"vincent"}}
+		c.Access = Access{Team: a.team, AUD: testAUD}
 	})
-	client := noRedirects(nil)
-	if code, page := do(t, client, http.MethodGet, h.url+"/", nil); code != http.StatusUnauthorized || !strings.Contains(page, "Log in with GitHub") {
-		t.Errorf("the list without a login: %d", code)
+	return h, a
+}
+
+// as is a client that sends a Cloudflare Access token with every request.
+func as(token string) *http.Client {
+	return &http.Client{
+		Transport:     headerTransport{token},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	if code, _ := do(t, client, http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}}); code != http.StatusUnauthorized {
-		t.Errorf("adding without a login: %d", code)
+}
+
+type headerTransport struct{ token string }
+
+func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set(accessHeader, h.token)
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestPagesNeedAccessAndCSRF(t *testing.T) {
+	h, a := startHubBehindAccess(t)
+	now := h.clock.t
+	if code, page := do(t, noRedirects(), http.MethodGet, h.url+"/", nil); code != http.StatusUnauthorized || !strings.Contains(page, "Cloudflare Access") {
+		t.Errorf("the list without an Access token: %d", code)
 	}
-	rec := httptest.NewRecorder()
-	h.srv.setSession(rec, "vincent")
-	jar, _ := cookiejar.New(nil)
-	u, _ := url.Parse(h.url)
-	jar.SetCookies(u, rec.Result().Cookies())
-	client = noRedirects(jar)
-	if code, _ := do(t, client, http.MethodGet, h.url+"/", nil); code != http.StatusOK {
-		t.Errorf("the list with a login: %d", code)
+	if code, _ := do(t, noRedirects(), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}}); code != http.StatusUnauthorized {
+		t.Errorf("adding without an Access token: %d", code)
 	}
-	if code, _ := do(t, client, http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}}); code != http.StatusForbidden {
+	good := a.token(t, now, nil)
+	code, page := do(t, as(good), http.MethodGet, h.url+"/", nil)
+	if code != http.StatusOK || !strings.Contains(page, "vincent@example.com") || !strings.Contains(page, "/cdn-cgi/access/logout") {
+		t.Errorf("the list with an Access token: %d\n%s", code, page)
+	}
+	if code, _ := do(t, as(good), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}}); code != http.StatusForbidden {
 		t.Errorf("adding without the CSRF token: %d", code)
 	}
-	tampered := rec.Result().Cookies()[0]
-	tampered.Value = strings.Replace(tampered.Value, ".", "x.", 1)
-	jar2, _ := cookiejar.New(nil)
-	jar2.SetCookies(u, []*http.Cookie{tampered})
-	if code, _ := do(t, noRedirects(jar2), http.MethodGet, h.url+"/", nil); code != http.StatusUnauthorized {
-		t.Errorf("a tampered session: %d", code)
+	id := identity{Email: "vincent@example.com", Subject: "user-1", IssuedAt: now.Unix()}
+	if code, _ := do(t, as(good), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusOK {
+		t.Errorf("adding with the CSRF token: %d", code)
 	}
-	h.clock.t = h.clock.t.Add(sessionLength)
-	if code, _ := do(t, client, http.MethodGet, h.url+"/", nil); code != http.StatusUnauthorized {
-		t.Errorf("an expired session: %d", code)
+	later := a.token(t, now.Add(time.Minute), nil)
+	if code, _ := do(t, as(later), http.MethodPost, h.url+"/machines", url.Values{"id": {"y"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusForbidden {
+		t.Errorf("a form from an earlier Access login: %d", code)
 	}
-}
 
-func fakeGitHub(t *testing.T, login string, orgState string) *httptest.Server {
-	t.Helper()
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
-		if r.PostFormValue("code") != "good" || r.PostFormValue("client_secret") != "secret" {
-			_, _ = io.WriteString(w, `{"error":"bad_verification_code"}`)
-			return
+	refused := map[string]string{
+		"another application": a.token(t, now, map[string]any{"aud": []string{"0000"}}),
+		"another team":        a.token(t, now, map[string]any{"iss": "https://other.cloudflareaccess.com"}),
+		"expired":             a.token(t, now.Add(-48*time.Hour), nil),
+		"not valid yet":       a.token(t, now, map[string]any{"nbf": now.Add(time.Hour).Unix()}),
+		"a service token":     a.token(t, now, map[string]any{"email": "", "common_name": "abc.access"}),
+		"tampered":            strings.Replace(good, ".", ".e30", 1),
+		"no JWT":              "not-a-token",
+	}
+	for name, token := range refused {
+		if code, _ := do(t, as(token), http.MethodGet, h.url+"/", nil); code != http.StatusForbidden {
+			t.Errorf("%s: %d", name, code)
 		}
-		_, _ = io.WriteString(w, `{"access_token":"gho_x"}`)
-	})
-	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"login": login})
-	})
-	mux.HandleFunc("GET /user/memberships/orgs/acme", func(w http.ResponseWriter, _ *http.Request) {
-		if orgState == "" {
-			http.NotFound(w, nil)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"state": orgState})
-	})
-	gh := httptest.NewServer(mux)
-	t.Cleanup(gh.Close)
-	return gh
-}
+	}
 
-func loginThroughGitHub(t *testing.T, login, orgState string, users []string) (int, string) {
-	t.Helper()
-	gh := fakeGitHub(t, login, orgState)
-	h := startHub(t, func(c *Config) {
-		c.NoLogin = false
-		c.GitHub = GitHub{
-			ClientID: "id", ClientSecret: "secret", Org: "acme", Users: users,
-			AuthorizeURL: gh.URL + "/login/oauth/authorize", TokenURL: gh.URL + "/login/oauth/access_token", APIURL: gh.URL,
-		}
-	})
-	jar, _ := cookiejar.New(nil)
-	client := noRedirects(jar)
-	resp, err := client.Get(h.url + "/login")
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
-	to, err := url.Parse(resp.Header.Get("Location"))
+	forger := &fakeAccess{team: a.team, key: other, kid: a.kid}
+	if code, _ := do(t, as(forger.token(t, now, nil)), http.MethodGet, h.url+"/", nil); code != http.StatusForbidden {
+		t.Errorf("signed with another key: %d", code)
+	}
+
+	// The machines' endpoints need no Access token.
+	if code, _ := do(t, noRedirects(), http.MethodGet, h.url+"/healthz", nil); code != http.StatusOK {
+		t.Errorf("healthz: %d", code)
+	}
+	if code, _ := do(t, noRedirects(), http.MethodGet, h.url+"/install/unknown", nil); code != http.StatusNotFound {
+		t.Errorf("an unknown install code: %d", code)
+	}
+}
+
+func TestAccessKeysRotate(t *testing.T) {
+	h, a := startHubBehindAccess(t)
+	now := h.clock.t
+	if code, _ := do(t, as(a.token(t, now, nil)), http.MethodGet, h.url+"/", nil); code != http.StatusOK {
+		t.Fatalf("first login: %d", code)
+	}
+	for range 3 {
+		do(t, as(a.token(t, now, nil)), http.MethodGet, h.url+"/", nil)
+	}
+	if *a.certs != 1 {
+		t.Errorf("fetched the keys %d times for one key", *a.certs)
+	}
+
+	// Cloudflare rotates its key: a token with the new kid makes the hub fetch the keys again.
+	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if to.Query().Get("redirect_uri") != h.url+"/auth/callback" {
-		t.Errorf("redirect_uri %s", to.Query().Get("redirect_uri"))
+	a.key, a.kid = newKey, "k2"
+	if code, _ := do(t, as(a.token(t, now, nil)), http.MethodGet, h.url+"/", nil); code != http.StatusForbidden {
+		t.Errorf("a new key right after a fetch: %d", code)
 	}
-	if code, _ := do(t, client, http.MethodGet, h.url+"/auth/callback?code=good&state=forged", nil); code != http.StatusBadRequest {
-		t.Errorf("a forged state: %d", code)
+	h.clock.t = now.Add(keysRetry)
+	if code, _ := do(t, as(a.token(t, h.clock.t, nil)), http.MethodGet, h.url+"/", nil); code != http.StatusOK {
+		t.Errorf("a new key after the retry wait: %d", code)
 	}
-	code, _ := do(t, client, http.MethodGet, h.url+"/auth/callback?code=good&state="+url.QueryEscape(to.Query().Get("state")), nil)
-	if code != http.StatusSeeOther {
-		return code, ""
-	}
-	return do(t, client, http.MethodGet, h.url+"/", nil)
-}
-
-func TestGitHubLogin(t *testing.T) {
-	if code, page := loginThroughGitHub(t, "Vincent", "", []string{"vincent"}); code != http.StatusOK || !strings.Contains(page, "Vincent") {
-		t.Errorf("a listed user: %d", code)
-	}
-	if code, _ := loginThroughGitHub(t, "member", "active", nil); code != http.StatusOK {
-		t.Errorf("an org member: %d", code)
-	}
-	if code, _ := loginThroughGitHub(t, "invited", "pending", nil); code != http.StatusForbidden {
-		t.Errorf("a pending org member: %d", code)
-	}
-	if code, _ := loginThroughGitHub(t, "stranger", "", nil); code != http.StatusForbidden {
-		t.Errorf("a stranger: %d", code)
+	if *a.certs != 2 {
+		t.Errorf("fetched the keys %d times", *a.certs)
 	}
 }
 
@@ -446,7 +511,7 @@ func TestAssess(t *testing.T) {
 func TestConfig(t *testing.T) {
 	env := func(vars map[string]string) func(string) string { return func(k string) string { return vars[k] } }
 	_, err := LoadConfig(env(map[string]string{}))
-	for _, want := range []string{"AQT_RIG_HUB_PUBLIC_URL", "AQT_RIG_HUB_CONFIG_REPO", "AQT_RIG_HUB_GITHUB_CLIENT_ID", "AQT_RIG_HUB_GITHUB_ORG"} {
+	for _, want := range []string{"AQT_RIG_HUB_PUBLIC_URL", "AQT_RIG_HUB_CONFIG_REPO", "AQT_RIG_HUB_ACCESS_TEAM", "AQT_RIG_HUB_ACCESS_AUD"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %s not named: %v", want, err)
 		}
@@ -457,12 +522,18 @@ func TestConfig(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Errorf("no login on every address: %v", err)
 	}
-	c, err := LoadConfig(env(map[string]string{
-		"AQT_RIG_HUB_PUBLIC_URL": "https://rig.example/", "AQT_RIG_HUB_CONFIG_REPO": "https://x/rig.git",
-		"AQT_RIG_HUB_GITHUB_CLIENT_ID": "a", "AQT_RIG_HUB_GITHUB_CLIENT_SECRET": "b", "AQT_RIG_HUB_GITHUB_USERS": "Vincent, luca",
-	}))
-	if err != nil || c.PublicURL != "https://rig.example" || len(c.GitHub.Users) != 2 || c.GitHub.Users[0] != "vincent" {
-		t.Errorf("a full config: %+v %v", c, err)
+	for _, team := range []string{"acme", "acme.cloudflareaccess.com", "https://acme.cloudflareaccess.com/"} {
+		c, err := LoadConfig(env(map[string]string{
+			"AQT_RIG_HUB_PUBLIC_URL": "https://rig.example/", "AQT_RIG_HUB_CONFIG_REPO": "https://x/rig.git",
+			"AQT_RIG_HUB_ACCESS_TEAM": team, "AQT_RIG_HUB_ACCESS_AUD": testAUD,
+		}))
+		if err != nil || c.PublicURL != "https://rig.example" || c.Access.Team != "https://acme.cloudflareaccess.com" {
+			t.Errorf("team %q: %+v %v", team, c.Access, err)
+		}
+	}
+	if _, err := LoadConfig(env(map[string]string{"AQT_RIG_HUB_ACCESS_TEAM": "http://acme.example", "AQT_RIG_HUB_ACCESS_AUD": "not a tag"})); err == nil ||
+		!strings.Contains(err.Error(), "AQT_RIG_HUB_ACCESS_TEAM") || !strings.Contains(err.Error(), "AQT_RIG_HUB_ACCESS_AUD") {
+		t.Errorf("a wrong team and tag: %v", err)
 	}
 	if _, err := LoadConfig(env(map[string]string{"AQT_RIG_HUB_PUBLIC_URL": "http://rig.example"})); err == nil || !strings.Contains(err.Error(), "must be https") {
 		t.Errorf("http to another machine: %v", err)

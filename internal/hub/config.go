@@ -15,6 +15,8 @@ const DefaultAqtRigVersion = "0.3.1"
 
 const defaultReleases = "https://github.com/Aquitano/aqt-rig/releases/download"
 
+var audTag = regexp.MustCompile(`^[0-9a-f]{32,128}$`)
+
 var version = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`)
 
 // Config is everything the hub reads from its environment.
@@ -28,23 +30,19 @@ type Config struct {
 	AqtRigVersion string
 	// Releases is the URL the release archives are under, one folder per v<version>.
 	Releases string
-	GitHub   GitHub
+	// Access is the Cloudflare Access application people reach the hub's pages through.
+	Access Access
 	// NoLogin lets anyone who reaches the hub use it. Only for trying the hub on this machine.
 	NoLogin bool
 }
 
-// GitHub is the OAuth app people log in with, and who may.
-type GitHub struct {
-	ClientID     string
-	ClientSecret string
-	// Org lets in every active member of this organization.
-	Org string
-	// Users lets in these logins, compared without case.
-	Users []string
-	// The URLs tests replace.
-	AuthorizeURL string
-	TokenURL     string
-	APIURL       string
+// Access is a Cloudflare Access application. Its policy decides who may use the hub; the hub
+// checks that each request carries a token Access signed for this application.
+type Access struct {
+	// Team is the team domain as a URL, such as https://acme.cloudflareaccess.com.
+	Team string
+	// AUD is the application's Application Audience (AUD) tag.
+	AUD string
 }
 
 // LoadConfig reads the AQT_RIG_HUB_* variables and lists every problem at once.
@@ -63,26 +61,22 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		AqtRigVersion: strings.TrimPrefix(get("AQT_RIG_VERSION", DefaultAqtRigVersion), "v"),
 		Releases:      strings.TrimRight(get("RELEASES", defaultReleases), "/"),
 		NoLogin:       get("NO_LOGIN", "") == "1",
-		//nolint:gosec // The secret comes from the environment; the literals are GitHub's public endpoints.
-		GitHub: GitHub{
-			ClientID:     get("GITHUB_CLIENT_ID", ""),
-			ClientSecret: get("GITHUB_CLIENT_SECRET", ""),
-			Org:          get("GITHUB_ORG", ""),
-			Users:        splitList(get("GITHUB_USERS", "")),
-			AuthorizeURL: "https://github.com/login/oauth/authorize",
-			TokenURL:     "https://github.com/login/oauth/access_token",
-			APIURL:       "https://api.github.com",
-		},
+		Access:        Access{Team: teamURL(get("ACCESS_TEAM", "")), AUD: get("ACCESS_AUD", "")},
 	}
 	return c, c.check()
 }
 
-func splitList(s string) []string {
-	var out []string
-	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' }) {
-		out = append(out, strings.ToLower(f))
+// teamURL makes https://acme.cloudflareaccess.com of acme, acme.cloudflareaccess.com or the URL
+// itself.
+func teamURL(team string) string {
+	team = strings.TrimRight(team, "/")
+	if team == "" || strings.Contains(team, "://") {
+		return team
 	}
-	return out
+	if !strings.Contains(team, ".") {
+		team += ".cloudflareaccess.com"
+	}
+	return "https://" + team
 }
 
 func (c Config) check() error {
@@ -105,11 +99,11 @@ func (c Config) check() error {
 			add("AQT_RIG_HUB_NO_LOGIN=1 lets anyone in, so AQT_RIG_HUB_ADDR must be a loopback address such as 127.0.0.1:8080, not %q", c.Addr)
 		}
 	} else {
-		if c.GitHub.ClientID == "" || c.GitHub.ClientSecret == "" {
-			add("AQT_RIG_HUB_GITHUB_CLIENT_ID and AQT_RIG_HUB_GITHUB_CLIENT_SECRET: set both, from a GitHub OAuth app whose callback URL is %s/auth/callback", c.PublicURL)
+		if u, err := url.Parse(c.Access.Team); err != nil || u.Scheme != "https" || u.Host == "" || u.Path != "" || u.RawQuery != "" {
+			add("AQT_RIG_HUB_ACCESS_TEAM: name the Cloudflare Zero Trust team domain, such as acme.cloudflareaccess.com")
 		}
-		if c.GitHub.Org == "" && len(c.GitHub.Users) == 0 {
-			add("AQT_RIG_HUB_GITHUB_ORG or AQT_RIG_HUB_GITHUB_USERS: name who may log in, or every GitHub account could")
+		if !audTag.MatchString(c.Access.AUD) {
+			add("AQT_RIG_HUB_ACCESS_AUD: set the Application Audience (AUD) tag of the hub's Access application, from its settings in Zero Trust")
 		}
 	}
 	return errors.Join(problems...)
@@ -145,9 +139,4 @@ func loopback(addr string) bool {
 func isLoopbackIP(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-// secure is whether cookies may only travel over https.
-func (c Config) secure() bool {
-	return strings.HasPrefix(c.PublicURL, "https://")
 }

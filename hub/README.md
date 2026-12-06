@@ -52,17 +52,45 @@ to stop its reports there, remove `report` from `~/.config/aqt-rig/machine.yaml`
 | --- | --- | --- |
 | `AQT_RIG_HUB_PUBLIC_URL` | (required) | Where people and machines reach the hub, such as `https://rig.example`. https, or http only to localhost, since aqt-rig reports only over https to another machine |
 | `AQT_RIG_HUB_CONFIG_REPO` | (required) | The git URL the install script runs `init` with |
-| `AQT_RIG_HUB_GITHUB_CLIENT_ID`, `AQT_RIG_HUB_GITHUB_CLIENT_SECRET` | (required) | A GitHub OAuth app (Settings → Developer settings → OAuth Apps) whose callback URL is `<public URL>/auth/callback` |
-| `AQT_RIG_HUB_GITHUB_USERS` | | GitHub logins that may log in, separated by commas |
-| `AQT_RIG_HUB_GITHUB_ORG` | | An organization whose active members may log in. The login then asks for `read:org`. An organization that restricts OAuth apps must approve the app first |
+| `AQT_RIG_HUB_ACCESS_TEAM` | (required) | The Cloudflare Zero Trust team domain, such as `acme.cloudflareaccess.com` (or just `acme`) |
+| `AQT_RIG_HUB_ACCESS_AUD` | (required) | The Application Audience (AUD) tag of the hub's Access application (its settings in Zero Trust → Access → Applications) |
 | `AQT_RIG_HUB_AQT_RIG_VERSION` | `0.3.1` | The aqt-rig release the install script installs |
 | `AQT_RIG_HUB_RELEASES` | `https://github.com/Aquitano/aqt-rig/releases/download` | Where the releases are, one folder per `v<version>` |
 | `AQT_RIG_HUB_ADDR` | `:8080` | Where the hub listens |
-| `AQT_RIG_HUB_DATA` | `/data` | The folder for `hub.json` and `session.key` |
+| `AQT_RIG_HUB_DATA` | `/data` | The folder for `hub.json` and `session.key`, the key that signs the forms' tokens |
 | `AQT_RIG_HUB_NO_LOGIN` | | `1` lets anyone in. Only with an `ADDR` on a loopback address, for trying the hub on one machine |
 
-At least one of `GITHUB_USERS` and `GITHUB_ORG` must be set, or any GitHub account could log in.
 The hub lists every missing or wrong variable when it refuses to start.
+
+## Logging in: Cloudflare Access
+
+People reach the hub's pages through [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-public-app/):
+its policy decides who may, with any of its login methods. The hub has no login of its own. It
+checks the token Access adds to every request it lets through (the `Cf-Access-Jwt-Assertion`
+header): signed with the team's keys, issued by the team, for the hub's application, not expired,
+and naming a person by email. A request without one, such as one that reaches the server around
+Cloudflare, gets no page.
+
+Machines cannot log in to Access, so the paths they use must bypass it. In Zero Trust → Access →
+Applications:
+
+1. **The hub** (self-hosted): the hub's hostname, such as `rig.example`, and an Allow policy for
+   the people who may use it. Copy its **Application Audience (AUD) tag** into
+   `AQT_RIG_HUB_ACCESS_AUD`.
+2. **The machines' paths** (self-hosted): the same hostname with the paths `api/report` and
+   `install/*`, and one policy with the action **Bypass**, include **Everyone**. The more specific
+   path wins over the hub's application. These paths take no login: the report token or the
+   install code is the credential.
+
+Check it from a machine that is not logged in:
+
+```sh
+curl -sI https://rig.example/ | head -1                     # Access's login: 302 to cloudflareaccess.com
+curl -sI https://rig.example/install/x | head -1            # the hub: 404
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://rig.example/api/report   # the hub: 401
+```
+
+**Log out** opens `/cdn-cgi/access/logout`, which ends the Cloudflare Access session.
 
 ## Running it
 
@@ -90,12 +118,14 @@ health check.
 - Report tokens and install codes are 256-bit random values. The hub stores only their SHA-256.
   The token appears once, in the install script, and lives on the machine in `report.token`
   (mode 600).
-- People log in with GitHub. The hub keeps no GitHub token: it asks GitHub who logged in and
-  whether they may, and then drops it. The session is a signed cookie for 12 hours, and every form
-  carries a token bound to it.
+- People log in through Cloudflare Access, and the hub checks Access's token on every request
+  to its pages, so it stays closed to a request that reaches the server around Cloudflare. It
+  fetches the team's keys from `<team>/cdn-cgi/access/certs`, keeps them for an hour, and fetches
+  them again when a token names a key it does not know (at most every 30 seconds). Every form
+  carries a token bound to the person and their Access login.
 - `/api/report`, `/install/<code>` and `/healthz` need no login: the token or the code is the
-  credential. Put no login proxy such as Cloudflare Access in front of them, since aqt-rig cannot
-  pass one.
+  credential. Access must let them through with a Bypass policy (see above), since aqt-rig cannot
+  log in to it.
 - A report body may be up to 1 MiB. A report whose `machine.id` differs from its token's machine
   is saved and shown as failing, since it means the token was copied to another machine.
 

@@ -54,8 +54,8 @@ footer { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem 2rem; color: var(--
 <body>
 <header>
   <a class="brand" href="/">aqt-rig hub</a>
-  {{with .Viewer}}<div class="who"><span>{{.Login}}</span>
-    <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Log out</button></form></div>{{end}}
+  {{with .Viewer}}<div class="who"><span>{{.Login}}</span>{{with .Logout}}
+    <a class="button" href="{{.}}">Log out</a>{{end}}</div>{{end}}
 </header>
 <main>{{template "content" .}}</main>
 <footer>aqt-rig hub {{.Version}}</footer>
