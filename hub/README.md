@@ -24,7 +24,8 @@ it so: `devbox-vincent`, `mbp-vincent`.
 
 ## Enrolling a machine
 
-1. In the hub: **Add machine**, with an id and, optionally, the profile `init` applies.
+1. In the hub: **Add machine**, with an id and, optionally, the profile `init` applies, from a
+   dropdown of the config repo's profiles (see [Profiles](#profiles)).
 2. The hub shows a command once. Run it on the machine, as the account aqt-rig sets up:
 
    ```sh
@@ -57,10 +58,24 @@ to stop its reports there, remove `report` from `~/.config/aqt-rig/machine.yaml`
 | `AQT_RIG_HUB_AQT_RIG_VERSION` | `0.3.1` | The aqt-rig release the install script installs |
 | `AQT_RIG_HUB_RELEASES` | `https://github.com/Aquitano/aqt-rig/releases/download` | Where the releases are, one folder per `v<version>` |
 | `AQT_RIG_HUB_ADDR` | `:8080` | Where the hub listens |
-| `AQT_RIG_HUB_DATA` | `/data` | The folder for `hub.json` and `session.key`, the key that signs the forms' tokens |
+| `AQT_RIG_HUB_DATA` | `/data` | The folder for `hub.json`, `session.key` (the key that signs the forms' tokens), the deploy key and the checkout of the config repo |
 | `AQT_RIG_HUB_NO_LOGIN` | | `1` lets anyone in. Only with an `ADDR` on a loopback address, for trying the hub on one machine |
 
 The hub lists every missing or wrong variable when it refuses to start.
+
+## Profiles
+
+**Add machine** offers the profiles of the config repo in a dropdown, with each one's OS, and
+refuses a name the repo does not declare. When the form opens, and its list is older than a
+minute, the hub fetches the tip of the repo's default branch into `/data/config-repo` and builds
+its `rig.ts` with aqt-rig's own engine, as a machine does. A read that fails keeps the profiles of
+the last one that worked and says why on the form; with none, the profile is a text field.
+
+The hub fetches an https URL without a login first, and then over SSH with its own deploy key, an
+ed25519 key it makes in `/data/deploy_key` on first start. A private repo needs that key, which
+the form shows under **How the hub reads the profiles** and the log names at start. On GitHub:
+the repo's Settings → Deploy keys → Add deploy key, without write access. The key reads one repo
+and never expires; there is no token to set or renew.
 
 ## Logging in: Cloudflare Access
 
@@ -126,6 +141,9 @@ health check.
 - `/api/report`, `/install/<code>` and `/healthz` need no login: the token or the code is the
   credential. Access must let them through with a Bypass policy (see above), since aqt-rig cannot
   log in to it.
+- The hub builds the config repo's `rig.ts` as aqt-rig does on a machine: in a child process with
+  its own JavaScript engine, where only the repo's files can be imported and nothing reads the
+  network or the environment. Its deploy key can only read the repo.
 - A report body may be up to 1 MiB. A report whose `machine.id` differs from its token's machine
   is saved and shown as failing, since it means the token was copied to another machine.
 

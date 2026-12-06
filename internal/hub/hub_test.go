@@ -342,18 +342,24 @@ func startHubBehindAccess(t *testing.T) (hubUnderTest, *fakeAccess) {
 }
 
 // as is a client that sends a Cloudflare Access token with every request.
-func as(token string) *http.Client {
+func as(token string) *http.Client { return asFrom(token, "") }
+
+// asFrom also sends an Origin header, as a browser does with a form.
+func asFrom(token, origin string) *http.Client {
 	return &http.Client{
-		Transport:     headerTransport{token},
+		Transport:     headerTransport{token, origin},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
-type headerTransport struct{ token string }
+type headerTransport struct{ token, origin string }
 
 func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set(accessHeader, h.token)
+	if h.origin != "" {
+		r.Header.Set("Origin", h.origin)
+	}
 	return http.DefaultTransport.RoundTrip(r)
 }
 
@@ -374,13 +380,35 @@ func TestPagesNeedAccessAndCSRF(t *testing.T) {
 	if code, _ := do(t, as(good), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}}); code != http.StatusForbidden {
 		t.Errorf("adding without the CSRF token: %d", code)
 	}
-	id := identity{Email: "vincent@example.com", Subject: "user-1", IssuedAt: now.Unix()}
+	id := identity{Email: "vincent@example.com", Subject: "user-1"}
 	if code, _ := do(t, as(good), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusOK {
 		t.Errorf("adding with the CSRF token: %d", code)
 	}
+	// Cloudflare may issue a new token while the form is open.
 	later := a.token(t, now.Add(time.Minute), nil)
-	if code, _ := do(t, as(later), http.MethodPost, h.url+"/machines", url.Values{"id": {"y"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusForbidden {
-		t.Errorf("a form from an earlier Access login: %d", code)
+	if code, _ := do(t, as(later), http.MethodPost, h.url+"/machines", url.Values{"id": {"y"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusOK {
+		t.Errorf("a form after Cloudflare renewed the token: %d", code)
+	}
+	luca := a.token(t, now, map[string]any{"email": "luca@example.com", "sub": "user-2"})
+	if code, _ := do(t, as(luca), http.MethodPost, h.url+"/machines", url.Values{"id": {"z"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusForbidden {
+		t.Errorf("another person's form token: %d", code)
+	}
+
+	// A browser sends the page's origin with a form, unless the referrer policy is no-referrer,
+	// when it sends "Origin: null".
+	if code, _ := do(t, asFrom(good, h.url), http.MethodPost, h.url+"/machines", url.Values{"id": {"from-browser"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusOK {
+		t.Errorf("a form from the hub's own page: %d", code)
+	}
+	if code, _ := do(t, asFrom(good, "https://evil.example"), http.MethodPost, h.url+"/machines", url.Values{"id": {"evil"}, "csrf": {h.srv.csrfToken(id)}}); code != http.StatusForbidden {
+		t.Errorf("a form from another site: %d", code)
+	}
+	resp, err := http.Get(h.url + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if p := resp.Header.Get("Referrer-Policy"); p == "no-referrer" || p == "" {
+		t.Errorf("Referrer-Policy %q makes browsers send Origin: null with every form", p)
 	}
 
 	refused := map[string]string{

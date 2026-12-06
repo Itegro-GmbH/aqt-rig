@@ -103,16 +103,30 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request, v viewer) {
 
 type newPage struct {
 	Error, ID, Profile string
+	// Profiles are the choices of a dropdown; without them the form has a text field.
+	Profiles profileList
+	// ReadAgo is how long ago the hub read the profiles.
+	ReadAgo         string
+	Repo, DeployKey string
 }
 
-func (s *Server) handleNewForm(w http.ResponseWriter, _ *http.Request, v viewer) {
-	s.render(w, http.StatusOK, "new", &v, newPage{})
+func (s *Server) newPage(list profileList) newPage {
+	p := newPage{Profiles: list, Repo: s.cfg.ConfigRepo, DeployKey: s.profiles.PublicKey}
+	if !list.ReadAt.IsZero() {
+		p.ReadAgo = Ago(s.now(), list.ReadAt)
+	}
+	return p
+}
+
+func (s *Server) handleNewForm(w http.ResponseWriter, r *http.Request, v viewer) {
+	s.render(w, http.StatusOK, "new", &v, s.newPage(s.profiles.current(r.Context())))
 }
 
 func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request, v viewer) {
 	id, profile := strings.TrimSpace(r.PostFormValue("id")), strings.TrimSpace(r.PostFormValue("profile"))
-	form := newPage{ID: id, Profile: profile}
-	if form.Error = checkNewMachine(id, profile); form.Error != "" {
+	form := s.newPage(s.profiles.cached())
+	form.ID, form.Profile = id, profile
+	if form.Error = checkNewMachine(id, profile, form.Profiles); form.Error != "" {
 		s.render(w, http.StatusBadRequest, "new", &v, form)
 		return
 	}

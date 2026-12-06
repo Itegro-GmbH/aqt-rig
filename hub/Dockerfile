@@ -9,7 +9,10 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/aqt-rig-hub ./cmd/aqt-rig-hub \
  && mkdir -p /out/data
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# git and ssh fetch the config repo for its profiles. ssh needs the user in /etc/passwd.
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates git openssh-client \
+ && addgroup -S -g 65532 hub && adduser -S -D -H -h /data -u 65532 -G hub hub
 COPY --from=build /out/aqt-rig-hub /aqt-rig-hub
 COPY --from=build --chown=65532:65532 /out/data /data
 USER 65532:65532

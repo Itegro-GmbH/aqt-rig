@@ -32,6 +32,8 @@ type Server struct {
 	now     func() time.Time
 	access  *accessVerifier
 	version string
+	// profiles reads the config repo's profiles for the Add machine form.
+	profiles *profileReader
 }
 
 // Options are what tests and main pass beyond the config.
@@ -67,6 +69,9 @@ func NewServer(cfg Config, opts Options) (*Server, error) {
 		s.version = "dev"
 	}
 	s.access = &accessVerifier{team: cfg.Access.Team, aud: cfg.Access.AUD, client: client, now: s.now}
+	if s.profiles, err = newProfileReader(cfg.ConfigRepo, cfg.DataDir, s.log, s.now); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -90,7 +95,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: with no-referrer a browser sends "Origin: null" on a form
+		// post, and checkCSRF would refuse every form.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
@@ -244,12 +251,15 @@ func (s *Server) newInstall(id string) (string, error) {
 	return "curl -fsSL " + s.cfg.PublicURL + "/install/" + code + " | sh", nil
 }
 
-func checkNewMachine(id, profile string) string {
+func checkNewMachine(id, profile string, profiles profileList) string {
 	if err := config.CheckID(id); err != nil {
 		return "The id must be 1 to 64 letters, digits, dots, dashes or underscores, such as devbox-vincent."
 	}
 	if profile != "" && !profileName.MatchString(profile) {
 		return "The profile must be 1 to 64 letters, digits, dots, dashes or underscores, or empty."
+	}
+	if profile != "" && len(profiles.Choices) > 0 && !profiles.has(profile) {
+		return "The config repo has no profile " + profile + ". Pick one from the list."
 	}
 	return ""
 }

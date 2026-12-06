@@ -39,9 +39,8 @@ var (
 
 // identity is who Cloudflare Access let through.
 type identity struct {
-	Email    string
-	Subject  string
-	IssuedAt int64
+	Email   string
+	Subject string
 }
 
 // accessVerifier checks the tokens of one Cloudflare Access application against its team's
@@ -118,7 +117,7 @@ func (v *accessVerifier) verify(ctx context.Context, token string) (identity, er
 	if err := c.check(v.team, v.aud, v.now()); err != nil {
 		return identity{}, err
 	}
-	return identity{Email: c.Email, Subject: c.Sub, IssuedAt: c.Iat}, nil
+	return identity{Email: c.Email, Subject: c.Sub}, nil
 }
 
 func (c accessClaims) check(team, aud string, now time.Time) error {
