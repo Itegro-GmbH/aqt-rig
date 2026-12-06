@@ -9,18 +9,24 @@
   <input type="text" id="id" name="id" value="{{.ID}}" required maxlength="64" pattern="[A-Za-z0-9._\-]{1,64}" placeholder="devbox-vincent" autocomplete="off">
   <p class="hint">One per account on a computer, since aqt-rig sets up one home folder. Letters, digits, dots, dashes and underscores.</p>
   <label for="profile">Profile</label>
-  {{if .Profiles}}
+  {{if .Profiles.Choices}}
   <select id="profile" name="profile">
-    <option value=""{{if not .Profile}} selected{{end}}>The default for the machine's OS</option>
-    {{range .Profiles}}<option value="{{.}}"{{if eq . $.Body.Profile}} selected{{end}}>{{.}}</option>
+    <option value=""{{if not .Profile}} selected{{end}}>The default for the machine's OS{{with .Profiles.Defaults}} ({{.}}){{end}}</option>
+    {{range .Profiles.Choices}}<option value="{{.Name}}"{{if eq .Name $.Body.Profile}} selected{{end}}>{{.Name}}{{with .OS}} · {{.}}{{end}}</option>
     {{end}}
   </select>
-  <p class="hint">The profile from the config repo's rig.ts that init applies.</p>
+  <p class="hint">The profiles of the config repo's rig.ts, read {{.ReadAgo}}.{{if .Profiles.Problem}} Reading it again failed: {{.Profiles.Problem}}{{end}}</p>
   {{else}}
   <input type="text" id="profile" name="profile" value="{{.Profile}}" maxlength="64" pattern="[A-Za-z0-9._\-]{0,64}" placeholder="the default for the machine's OS" autocomplete="off">
-  <p class="hint">The profile from the config repo's rig.ts that init applies. Leave it empty for the default. Set AQT_RIG_HUB_PROFILES to pick it from a list.</p>
+  <p class="hint">The profile from the config repo's rig.ts that init applies. Leave it empty for the default.</p>
+  {{if .Profiles.Problem}}<p class="error">The hub could not read the profiles of {{.Repo}}: {{.Profiles.Problem}}</p>{{end}}
   {{end}}
   <p><button class="primary" type="submit">Add and make the install command</button> <a href="/">Cancel</a></p>
 </form>
 </div>
+<details class="card more"{{if and .Profiles.Problem (not .Profiles.Choices)}} open{{end}}>
+  <summary>How the hub reads the profiles</summary>
+  <p>When this form opens, at most once a minute, the hub fetches {{.Repo}} and builds its rig.ts. A private repo needs the hub's deploy key, read-only. On GitHub: the repo's Settings → Deploy keys → Add deploy key, without write access.</p>
+  <code class="command">{{.DeployKey}}</code>
+</details>
 {{end}}{{end}}

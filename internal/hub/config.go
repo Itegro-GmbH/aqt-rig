@@ -6,9 +6,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
-	"unicode"
 )
 
 // DefaultAqtRigVersion is the aqt-rig release the install script installs unless
@@ -32,9 +30,6 @@ type Config struct {
 	AqtRigVersion string
 	// Releases is the URL the release archives are under, one folder per v<version>.
 	Releases string
-	// Profiles are the config repo's profiles, offered when a machine is added. With none, the
-	// form takes any name.
-	Profiles []string
 	// Access is the Cloudflare Access application people reach the hub's pages through.
 	Access Access
 	// NoLogin lets anyone who reaches the hub use it. Only for trying the hub on this machine.
@@ -65,22 +60,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ConfigRepo:    get("CONFIG_REPO", ""),
 		AqtRigVersion: strings.TrimPrefix(get("AQT_RIG_VERSION", DefaultAqtRigVersion), "v"),
 		Releases:      strings.TrimRight(get("RELEASES", defaultReleases), "/"),
-		Profiles:      splitList(get("PROFILES", "")),
 		NoLogin:       get("NO_LOGIN", "") == "1",
 		Access:        Access{Team: teamURL(get("ACCESS_TEAM", "")), AUD: get("ACCESS_AUD", "")},
 	}
 	return c, c.check()
-}
-
-// splitList splits a list separated by commas or spaces, without empty or repeated names.
-func splitList(raw string) []string {
-	var out []string
-	for _, name := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
-		if !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
 }
 
 // teamURL makes https://acme.cloudflareaccess.com of acme, acme.cloudflareaccess.com or the URL
@@ -107,11 +90,6 @@ func (c Config) check() error {
 	}
 	if !version.MatchString(c.AqtRigVersion) {
 		add("AQT_RIG_HUB_AQT_RIG_VERSION: %q is not a release version such as %s", c.AqtRigVersion, DefaultAqtRigVersion)
-	}
-	for _, name := range c.Profiles {
-		if !profileName.MatchString(name) {
-			add("AQT_RIG_HUB_PROFILES: %q is not a profile name: 1 to 64 letters, digits, dots, dashes or underscores", name)
-		}
 	}
 	if !strings.HasPrefix(c.Releases, "https://") {
 		add("AQT_RIG_HUB_RELEASES: %q is not an https URL", c.Releases)

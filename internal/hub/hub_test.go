@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -566,47 +565,5 @@ func TestConfig(t *testing.T) {
 	}
 	if _, err := LoadConfig(env(map[string]string{"AQT_RIG_HUB_PUBLIC_URL": "http://rig.example"})); err == nil || !strings.Contains(err.Error(), "must be https") {
 		t.Errorf("http to another machine: %v", err)
-	}
-	c, _ := LoadConfig(env(map[string]string{"AQT_RIG_HUB_PROFILES": " vincent-linux, vincent-mbp\nvincent-linux  vincent-devbox,,"}))
-	if want := []string{"vincent-linux", "vincent-mbp", "vincent-devbox"}; !slices.Equal(c.Profiles, want) {
-		t.Errorf("profiles %q, want %q", c.Profiles, want)
-	}
-	if _, err := LoadConfig(env(map[string]string{"AQT_RIG_HUB_PROFILES": "ok,not/a/name"})); err == nil || !strings.Contains(err.Error(), `AQT_RIG_HUB_PROFILES: "not/a/name"`) {
-		t.Errorf("a wrong profile name: %v", err)
-	}
-}
-
-func TestProfileDropdown(t *testing.T) {
-	h := startHub(t, func(c *Config) { c.Profiles = []string{"vincent-linux", "vincent-mbp"} })
-	_, page := do(t, noRedirects(), http.MethodGet, h.url+"/machines/new", nil)
-	for _, want := range []string{`<select id="profile" name="profile">`, `<option value="vincent-linux">vincent-linux</option>`, `<option value="vincent-mbp">vincent-mbp</option>`, `<option value="" selected>`} {
-		if !strings.Contains(page, want) {
-			t.Errorf("the form lacks %s:\n%s", want, page)
-		}
-	}
-	if strings.Contains(page, `type="text" id="profile"`) {
-		t.Error("the form has a text field for the profile and a dropdown")
-	}
-
-	csrf := h.srv.csrfToken(identity{Email: "local", Subject: "local"})
-	code, page := do(t, noRedirects(), http.MethodPost, h.url+"/machines", url.Values{"id": {"x"}, "profile": {"vincent-typo"}, "csrf": {csrf}})
-	if code != http.StatusBadRequest || !strings.Contains(page, "Pick a profile from the list") {
-		t.Errorf("a profile not in the list: %d\n%s", code, page)
-	}
-	// The form keeps the choice when it comes back with an error.
-	code, page = do(t, noRedirects(), http.MethodPost, h.url+"/machines", url.Values{"id": {"no spaces"}, "profile": {"vincent-mbp"}, "csrf": {csrf}})
-	if code != http.StatusBadRequest || !strings.Contains(page, `<option value="vincent-mbp" selected>`) {
-		t.Errorf("the choice is lost: %d\n%s", code, page)
-	}
-
-	h.addMachine(t, "home-server-vincent", "vincent-linux")
-	h.addMachine(t, "mbp-vincent", "")
-	if m, _ := h.srv.store.Machine("home-server-vincent"); m.Profile != "vincent-linux" {
-		t.Errorf("profile %q", m.Profile)
-	}
-
-	_, page = do(t, noRedirects(), http.MethodGet, startHub(t, nil).url+"/machines/new", nil)
-	if !strings.Contains(page, `type="text" id="profile"`) || strings.Contains(page, "<select") {
-		t.Errorf("without AQT_RIG_HUB_PROFILES the form has no text field:\n%s", page)
 	}
 }

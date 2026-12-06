@@ -50,6 +50,9 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		return 1
 	}
 	log.Info("aqt-rig hub listening", "addr", ln.Addr().String(), "public_url", cfg.PublicURL, "version", version)
+	log.Info("a private config repo needs this deploy key, read-only", "key", srv.profiles.PublicKey)
+	// The first Add machine form then finds the profiles read.
+	go srv.profiles.current(ctx)
 	done := make(chan error, 1)
 	go func() { done <- httpServer.Serve(ln) }()
 	select {
