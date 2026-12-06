@@ -1,0 +1,48 @@
+{{define "title"}}{{.Body.ID}} · aqt-rig hub{{end}}
+{{define "content"}}{{with .Body}}
+<p><a href="/">← Machines</a></p>
+<div class="row"><h1 class="grow">{{.ID}} <span class="badge h-{{.Health}}">{{.Health}}</span></h1></div>
+
+{{if .Command}}
+<div class="card">
+  <h2 style="margin-top:0">Install command</h2>
+  <p>Run this on the machine, as the account aqt-rig should set up, not as root. It works for {{.CommandValid}} or until the machine's first report, and it holds the machine's report token: do not share it. It is shown only now.</p>
+  <pre><code class="command">{{.Command}}</code></pre>
+  <p class="hint">A private config repo needs a GitHub login first: <code>gh auth login</code>, then <code>gh auth setup-git</code>.</p>
+</div>
+{{end}}
+
+{{if .Issues}}<h2>Needs a look</h2><div class="card"><ul class="issues">{{range .Issues}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
+
+<h2>Machine</h2>
+<div class="card"><dl>
+  <dt>Host</dt><dd>{{or .Host "–"}}{{if .OS}} · {{.OS}}{{end}}</dd>
+  <dt>Profile</dt><dd>{{or .Profile "–"}}{{if .ProfileSource}} <span class="muted">({{.ProfileSource}})</span>{{end}}{{if .InitProfile}} <span class="muted">· init --profile {{.InitProfile}}</span>{{end}}</dd>
+  <dt>aqt-rig</dt><dd>{{or .Version "–"}}</dd>
+  <dt>Repo</dt><dd>{{or .Repo "–"}}{{if .Head}} <span class="muted">at {{.Head}}</span>{{end}}</dd>
+  <dt>Sync</dt><dd>{{or .Sync "–"}}{{if .LastOK}} <span class="muted">· last good {{.LastOK}}</span>{{end}}</dd>
+  <dt>Apply</dt><dd>{{or .Apply "–"}}</dd>
+  <dt>Timer</dt><dd>{{or .Timer "–"}}</dd>
+  <dt>Last report</dt><dd>{{or .LastReport "none yet"}}</dd>
+  <dt>Added</dt><dd>{{.Added}}</dd>
+  {{if .InstallState}}<dt>Install command</dt><dd>{{.InstallState}}</dd>{{end}}
+</dl></div>
+
+{{if .History}}
+<h2>Reports</h2>
+<div class="table"><table>
+  <thead><tr><th>When</th><th>Run</th><th>Health</th><th>Summary</th></tr></thead>
+  <tbody>{{range .History}}<tr><td title="{{.At}}">{{.Ago}}</td><td>{{.Event}}{{if .Source}} <span class="muted">{{.Source}}</span>{{end}}</td><td><span class="badge h-{{.Health}}">{{.Health}}</span></td><td>{{.Summary}}</td></tr>{{end}}</tbody>
+</table></div>
+{{end}}
+
+{{if .Raw}}<h2>Last report</h2><details class="card"><summary>status --json</summary><pre>{{.Raw}}</pre></details>{{end}}
+
+<h2>Manage</h2>
+<div class="card row">
+  <form class="inline" method="post" action="/machines/{{.ID}}/install"><input type="hidden" name="csrf" value="{{$.Viewer.CSRF}}"><button type="submit">New install command</button></form>
+  <span class="muted grow">Makes a new command. Fetching it replaces the machine's report token.</span>
+  <form class="inline" method="post" action="/machines/{{.ID}}/delete"><input type="hidden" name="csrf" value="{{$.Viewer.CSRF}}"><input type="text" name="confirm" placeholder="type {{.ID}} to remove" aria-label="Type the id to remove the machine" autocomplete="off" required style="width:auto"> <button class="danger" type="submit">Remove</button></form>
+</div>
+<p class="hint">Remove stops the hub from taking the machine's reports. On the machine itself, aqt-rig keeps running: remove <code>report</code> from <code>~/.config/aqt-rig/machine.yaml</code> there.</p>
+{{end}}{{end}}

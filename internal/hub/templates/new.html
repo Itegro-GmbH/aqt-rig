@@ -1,0 +1,17 @@
+{{define "title"}}Add machine · aqt-rig hub{{end}}
+{{define "content"}}{{with .Body}}
+<h1>Add machine</h1>
+<div class="card">
+<form method="post" action="/machines">
+  <input type="hidden" name="csrf" value="{{$.Viewer.CSRF}}">
+  {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+  <label for="id">Id</label>
+  <input type="text" id="id" name="id" value="{{.ID}}" required maxlength="64" pattern="[A-Za-z0-9._\-]{1,64}" placeholder="devbox-vincent" autocomplete="off">
+  <p class="hint">One per account on a computer, since aqt-rig sets up one home folder. Letters, digits, dots, dashes and underscores.</p>
+  <label for="profile">Profile</label>
+  <input type="text" id="profile" name="profile" value="{{.Profile}}" maxlength="64" pattern="[A-Za-z0-9._\-]{0,64}" placeholder="the default for the machine's OS" autocomplete="off">
+  <p class="hint">The profile from the config repo's rig.ts that init applies. Leave it empty for the default.</p>
+  <p><button class="primary" type="submit">Add and make the install command</button> <a href="/">Cancel</a></p>
+</form>
+</div>
+{{end}}{{end}}
