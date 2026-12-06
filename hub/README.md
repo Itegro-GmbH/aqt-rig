@@ -24,7 +24,8 @@ it so: `devbox-vincent`, `mbp-vincent`.
 
 ## Enrolling a machine
 
-1. In the hub: **Add machine**, with an id and, optionally, the profile `init` applies.
+1. In the hub: **Add machine**, with an id and, optionally, the profile `init` applies: from a
+   dropdown of `AQT_RIG_HUB_PROFILES`, or typed when that is not set.
 2. The hub shows a command once. Run it on the machine, as the account aqt-rig sets up:
 
    ```sh
@@ -54,6 +55,7 @@ to stop its reports there, remove `report` from `~/.config/aqt-rig/machine.yaml`
 | `AQT_RIG_HUB_CONFIG_REPO` | (required) | The git URL the install script runs `init` with |
 | `AQT_RIG_HUB_ACCESS_TEAM` | (required) | The Cloudflare Zero Trust team domain, such as `acme.cloudflareaccess.com` (or just `acme`) |
 | `AQT_RIG_HUB_ACCESS_AUD` | (required) | The Application Audience (AUD) tag of the hub's Access application (its settings in Zero Trust → Access → Applications) |
+| `AQT_RIG_HUB_PROFILES` | | The config repo's profiles, separated by commas or spaces, such as `vincent-linux,vincent-mbp`. **Add machine** offers them in a dropdown and takes no other. Without it, the profile is a text field. The hub cannot build `rig.ts`, so list a new profile here when you add one to the repo |
 | `AQT_RIG_HUB_AQT_RIG_VERSION` | `0.3.1` | The aqt-rig release the install script installs |
 | `AQT_RIG_HUB_RELEASES` | `https://github.com/Aquitano/aqt-rig/releases/download` | Where the releases are, one folder per `v<version>` |
 | `AQT_RIG_HUB_ADDR` | `:8080` | Where the hub listens |

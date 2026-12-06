@@ -9,8 +9,17 @@
   <input type="text" id="id" name="id" value="{{.ID}}" required maxlength="64" pattern="[A-Za-z0-9._\-]{1,64}" placeholder="devbox-vincent" autocomplete="off">
   <p class="hint">One per account on a computer, since aqt-rig sets up one home folder. Letters, digits, dots, dashes and underscores.</p>
   <label for="profile">Profile</label>
+  {{if .Profiles}}
+  <select id="profile" name="profile">
+    <option value=""{{if not .Profile}} selected{{end}}>The default for the machine's OS</option>
+    {{range .Profiles}}<option value="{{.}}"{{if eq . $.Body.Profile}} selected{{end}}>{{.}}</option>
+    {{end}}
+  </select>
+  <p class="hint">The profile from the config repo's rig.ts that init applies.</p>
+  {{else}}
   <input type="text" id="profile" name="profile" value="{{.Profile}}" maxlength="64" pattern="[A-Za-z0-9._\-]{0,64}" placeholder="the default for the machine's OS" autocomplete="off">
-  <p class="hint">The profile from the config repo's rig.ts that init applies. Leave it empty for the default.</p>
+  <p class="hint">The profile from the config repo's rig.ts that init applies. Leave it empty for the default. Set AQT_RIG_HUB_PROFILES to pick it from a list.</p>
+  {{end}}
   <p><button class="primary" type="submit">Add and make the install command</button> <a href="/">Cancel</a></p>
 </form>
 </div>

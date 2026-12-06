@@ -103,16 +103,18 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request, v viewer) {
 
 type newPage struct {
 	Error, ID, Profile string
+	// Profiles are the choices of a dropdown; without them the form has a text field.
+	Profiles []string
 }
 
 func (s *Server) handleNewForm(w http.ResponseWriter, _ *http.Request, v viewer) {
-	s.render(w, http.StatusOK, "new", &v, newPage{})
+	s.render(w, http.StatusOK, "new", &v, newPage{Profiles: s.cfg.Profiles})
 }
 
 func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request, v viewer) {
 	id, profile := strings.TrimSpace(r.PostFormValue("id")), strings.TrimSpace(r.PostFormValue("profile"))
-	form := newPage{ID: id, Profile: profile}
-	if form.Error = checkNewMachine(id, profile); form.Error != "" {
+	form := newPage{ID: id, Profile: profile, Profiles: s.cfg.Profiles}
+	if form.Error = checkNewMachine(id, profile, s.cfg.Profiles); form.Error != "" {
 		s.render(w, http.StatusBadRequest, "new", &v, form)
 		return
 	}

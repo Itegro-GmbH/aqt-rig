@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -246,12 +247,15 @@ func (s *Server) newInstall(id string) (string, error) {
 	return "curl -fsSL " + s.cfg.PublicURL + "/install/" + code + " | sh", nil
 }
 
-func checkNewMachine(id, profile string) string {
+func checkNewMachine(id, profile string, profiles []string) string {
 	if err := config.CheckID(id); err != nil {
 		return "The id must be 1 to 64 letters, digits, dots, dashes or underscores, such as devbox-vincent."
 	}
 	if profile != "" && !profileName.MatchString(profile) {
 		return "The profile must be 1 to 64 letters, digits, dots, dashes or underscores, or empty."
+	}
+	if profile != "" && len(profiles) > 0 && !slices.Contains(profiles, profile) {
+		return "Pick a profile from the list."
 	}
 	return ""
 }
