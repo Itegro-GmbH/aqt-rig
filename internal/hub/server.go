@@ -30,7 +30,7 @@ type Server struct {
 	key     []byte
 	log     *slog.Logger
 	now     func() time.Time
-	client  *http.Client
+	access  *accessVerifier
 	version string
 }
 
@@ -48,23 +48,25 @@ func NewServer(cfg Config, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := loadSessionKey(cfg.DataDir)
+	key, err := loadKey(cfg.DataDir)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: store, key: key, log: opts.Log, now: opts.Now, client: opts.Client, version: opts.Version}
+	s := &Server{cfg: cfg, store: store, key: key, log: opts.Log, now: opts.Now, version: opts.Version}
 	if s.log == nil {
 		s.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if s.now == nil {
 		s.now = time.Now
 	}
-	if s.client == nil {
-		s.client = &http.Client{Timeout: 10 * time.Second}
+	client := opts.Client
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	if s.version == "" {
 		s.version = "dev"
 	}
+	s.access = &accessVerifier{team: cfg.Access.Team, aud: cfg.Access.AUD, client: client, now: s.now}
 	return s, nil
 }
 
@@ -74,9 +76,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	mux.HandleFunc("POST /api/report", s.handleReport)
 	mux.HandleFunc("GET /install/{code}", s.handleInstall)
-	mux.HandleFunc("GET /login", s.handleLogin)
-	mux.HandleFunc("GET /auth/callback", s.handleCallback)
-	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /{$}", s.people(s.handleIndex))
 	mux.HandleFunc("GET /machines/new", s.people(s.handleNewForm))
 	mux.HandleFunc("POST /machines", s.people(s.handleAdd))
@@ -100,29 +99,55 @@ func securityHeaders(next http.Handler) http.Handler {
 type viewer struct {
 	Login string
 	CSRF  string
+	// Logout is the Cloudflare Access logout URL, empty without a login.
+	Logout string
 }
 
-// people lets a request through only with a session, and only with its CSRF token when it
-// changes something.
+// people lets a request through only with a valid Cloudflare Access token, and only with its CSRF
+// token when it changes something.
 func (s *Server) people(next func(http.ResponseWriter, *http.Request, viewer)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		login, raw, ok := s.sessionOf(r)
-		if !ok {
-			if r.Method == http.MethodGet {
-				s.page(w, r, http.StatusUnauthorized, "login", nil)
-				return
-			}
-			http.Error(w, "log in first", http.StatusUnauthorized)
+		id, err := s.identityOf(r)
+		if err != nil {
+			s.refuse(w, r, err)
 			return
 		}
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
-			if !s.checkCSRF(r, raw) {
+			if !s.checkCSRF(r, id) {
 				http.Error(w, "the form is out of date: reload the page and try again", http.StatusForbidden)
 				return
 			}
 		}
-		next(w, r, viewer{Login: login, CSRF: s.csrfToken(raw)})
+		v := viewer{Login: id.Email, CSRF: s.csrfToken(id)}
+		if !s.cfg.NoLogin {
+			v.Logout = "/cdn-cgi/access/logout"
+		}
+		next(w, r, v)
+	}
+}
+
+// refuse answers a request without a valid Cloudflare Access token.
+func (s *Server) refuse(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, errNoAccessToken):
+		s.log.Warn("request without a Cloudflare Access token", "path", r.URL.Path)
+		s.page(w, r, http.StatusUnauthorized, "message", messagePage{
+			Title: "Log in through Cloudflare",
+			Text:  "The hub's pages open only through Cloudflare Access. Open " + s.cfg.PublicURL + " to log in.",
+		})
+	case errors.Is(err, errBadToken):
+		s.log.Warn("request with a Cloudflare Access token the hub refuses", "path", r.URL.Path, "error", err)
+		s.page(w, r, http.StatusForbidden, "message", messagePage{
+			Title: "Login not accepted",
+			Text:  "Cloudflare's login for this page is not valid for the hub. Open " + s.cfg.PublicURL + " again to log in anew.",
+		})
+	default:
+		s.log.Error("check a Cloudflare Access token", "error", err)
+		s.page(w, r, http.StatusServiceUnavailable, "message", messagePage{
+			Title: "Login cannot be checked",
+			Text:  "The hub could not fetch Cloudflare's keys to check the login. Try again in a minute.",
+		})
 	}
 }
 

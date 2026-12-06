@@ -18,7 +18,7 @@ var templateFiles embed.FS
 
 var pages = func() map[string]*template.Template {
 	out := map[string]*template.Template{}
-	for _, name := range []string{"login", "message", "index", "new", "machine"} {
+	for _, name := range []string{"message", "index", "new", "machine"} {
 		out[name] = template.Must(template.ParseFS(templateFiles, "templates/layout.html", "templates/"+name+".html"))
 	}
 	return out
