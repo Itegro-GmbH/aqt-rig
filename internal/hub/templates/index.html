@@ -1,0 +1,22 @@
+{{define "title"}}Machines · aqt-rig hub{{end}}
+{{define "content"}}{{with .Body}}
+<div class="row"><h1 class="grow">Machines</h1><a class="button primary" href="/machines/new">Add machine</a></div>
+{{if .Rows}}
+<div class="counts">{{range .Counts}}<span class="badge h-{{.Health}}">{{.N}} {{.Health}}</span>{{end}}</div>
+<div class="table"><table>
+  <thead><tr><th>Machine</th><th>Health</th><th>Profile</th><th>Last report</th><th>Last good sync</th><th>aqt-rig</th></tr></thead>
+  <tbody>{{range .Rows}}
+  <tr>
+    <td class="id"><a href="/machines/{{.ID}}">{{.ID}}</a>{{if .Host}}<div class="muted">{{.Host}}{{if .OS}} · {{.OS}}{{end}}</div>{{end}}</td>
+    <td><span class="badge h-{{.Health}}">{{.Health}}</span>{{if .Issues}}<ul class="issues">{{range .Issues}}<li>{{.}}</li>{{end}}</ul>{{end}}</td>
+    <td>{{or .Profile "–"}}</td>
+    <td>{{or .LastReport "–"}}{{if .Event}}<div class="muted">{{.Event}}</div>{{end}}</td>
+    <td>{{or .LastOK "–"}}</td>
+    <td>{{or .Version "–"}}</td>
+  </tr>{{end}}
+  </tbody>
+</table></div>
+{{else}}
+<div class="card"><p>No machine reports here yet. <a href="/machines/new">Add the first one</a>: the hub gives you a command to run on it.</p></div>
+{{end}}
+{{end}}{{end}}
