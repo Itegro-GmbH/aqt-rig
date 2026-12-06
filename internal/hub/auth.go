@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 )
 
 // randomToken is 32 random bytes in URL-safe base64.
@@ -68,10 +67,10 @@ func (s *Server) identityOf(r *http.Request) (identity, error) {
 	return s.access.verify(r.Context(), token)
 }
 
-// csrfToken is bound to the person and to their Cloudflare Access login, so a new login makes
-// new tokens.
+// csrfToken is bound to the person. Not to their Access token: Cloudflare may issue a new one
+// while a form is open, and the form would then fail.
 func (s *Server) csrfToken(id identity) string {
-	return s.sign([]byte("csrf\x00" + id.Subject + "\x00" + id.Email + "\x00" + strconv.FormatInt(id.IssuedAt, 10)))
+	return s.sign([]byte("csrf\x00" + id.Subject + "\x00" + id.Email))
 }
 
 // checkCSRF accepts a form only with the token of the login that posts it, and only from the
