@@ -58,4 +58,5 @@ COPY access/ ./
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /access main.go access.go
 
 FROM hub AS itegro
+COPY --from=access-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=access-build /access /app/access
