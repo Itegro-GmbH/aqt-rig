@@ -1,6 +1,7 @@
+# Existing Hub checkouts can still hold local settings and data here.
+/examples/hub/
 /bin/
 /dist/
 /sim/work/
-__pycache__/
 /aqt-rig
 /aqt-rig.exe

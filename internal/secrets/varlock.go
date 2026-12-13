@@ -17,7 +17,9 @@ import (
 
 // Value is what Varlock resolved for one name on this machine.
 type Value struct {
-	Value     string
+	Value string
+	// Raw is the value as Varlock's JSON holds it, so a number stays a number.
+	Raw       json.RawMessage
 	Set       bool
 	Sensitive bool
 	// Problem is Varlock's message when the value breaks its type or is required and unset.
@@ -38,41 +40,49 @@ func (v Value) Missing() bool { return v.Problem == required }
 // Invalid says whether Varlock has an error for the value other than that it is missing.
 func (v Value) Invalid() bool { return v.Problem != "" && !v.Missing() }
 
-// Values are what Varlock made of .env.schema, .env.local and the shared values on this machine.
+// Values are what Varlock made of .env.schema, .env.local and the profile's files on this machine.
 type Values struct {
 	// Items are the declared names, and the names .env.local adds.
 	Items map[string]Value
-	// Stored are the names secrets.sops.json holds, which need no key to read.
-	Stored []string
 	// NoSchema is a repo without .env.schema, where Varlock does not run.
 	NoSchema bool
 	// Unread says why Varlock gave no values at all; Items is then empty.
 	Unread error
 }
 
-// ErrNoSchema is a schema Varlock could not load for a reason that names no repo file. Its own
-// message is not shown, since it can quote what the schema's loader printed.
-var ErrNoSchema = errors.New("varlock could not load " + Schema + "; run varlock load in the repo to see why")
-
 // UnreadFileError is a repo file Varlock could not read, such as a .env.local that does not parse.
 // Only the file is named, since Varlock's message can quote characters of a value.
-type UnreadFileError struct{ File string }
+type UnreadFileError struct{ File, Profile string }
 
 func (e UnreadFileError) Error() string {
-	return "varlock could not read " + e.File + "; run varlock load in the repo to see why"
+	return "varlock could not read " + e.File + seeWhy(e.Profile)
 }
 
-// rootError is why Varlock loaded nothing: the first root message that starts with .env.schema
-// or .env.local and a colon names that file, and any other is ErrNoSchema.
-func rootError(messages []string) error {
+// seeWhy is the advice to run Varlock by hand as aqt-rig runs it, for the profile.
+func seeWhy(profile string) string {
+	if profile == "" {
+		return "; run varlock load in the repo to see why"
+	}
+	return "; run varlock load in the repo with " + ProfileVariable + "=" + profile + " to see why"
+}
+
+// rootError is why Varlock loaded nothing: the first root message that starts with a file Varlock
+// reads for the profile and a colon names that file, and any other says the schema did not load.
+// Its own message is not shown, since it can quote what the schema's loader printed.
+func rootError(messages []string, profile string) error {
+	files := []string{Schema, Local}
+	if profile != "" {
+		committed, local := ProfileFiles(profile)
+		files = append(files, committed, local)
+	}
 	for _, message := range messages {
-		for _, file := range []string{Schema, Local} {
+		for _, file := range files {
 			if strings.HasPrefix(message, file+":") {
-				return UnreadFileError{File: file}
+				return UnreadFileError{File: file, Profile: profile}
 			}
 		}
 	}
-	return ErrNoSchema
+	return errors.New("varlock could not load " + Schema + seeWhy(profile))
 }
 
 // ErrNoMiseVersion is a mise shim for varlock that has no version for the repo's folder.
@@ -87,51 +97,54 @@ func OrPin(hint, where string) string {
 	return hint + ", or pin a version " + where
 }
 
-// miseShim is the whole line a mise shim prints when it has no version of tool for the folder.
-func miseShim(tool Tool) string { return "mise ERROR No version is set for shim: " + string(tool) }
+// miseShim is the whole line a mise shim prints when it has no version of varlock for the folder.
+const miseShim = "mise ERROR No version is set for shim: varlock"
+
+// shimRefused says whether the first line Varlock wrote to standard error is a mise shim's that
+// has no version of varlock for the folder.
+func shimRefused(stderr string) bool {
+	for line := range strings.Lines(stderr) {
+		if line = strings.TrimSpace(line); line != "" {
+			return line == miseShim
+		}
+	}
+	return false
+}
 
 // noJSON is a Varlock that printed no JSON. Its standard error may quote values, so it says why
 // only when Varlock never ran: the program did not start, or a mise shim refused to start it.
-func noJSON(stderr string, runErr error, hint string) error {
+func noJSON(stderr string, runErr error, hint, profile string) error {
 	var exit *exec.ExitError
 	if runErr != nil && !errors.As(runErr, &exit) {
 		return fmt.Errorf("varlock could not load %s: %w", Schema, runErr)
 	}
-	for line := range strings.Lines(stderr) {
-		if line = strings.TrimSpace(line); line != "" {
-			if line == miseShim(Varlock) {
-				return fmt.Errorf("varlock could not load %s: %w; %s", Schema, ErrNoMiseVersion, OrPin(hint, "in a mise file the profile links"))
-			}
-			break
-		}
+	if shimRefused(stderr) {
+		return fmt.Errorf("varlock could not load %s: %w; %s", Schema, ErrNoMiseVersion, OrPin(hint, "in a mise file the profile links"))
 	}
 	status := "it printed no JSON"
 	if runErr != nil {
 		status = runErr.Error()
 	}
-	return fmt.Errorf("varlock could not load %s (%s); run varlock load in the repo to see why", Schema, status)
+	return fmt.Errorf("varlock could not load %s (%s)%s", Schema, status, seeWhy(profile))
 }
 
-// Values runs Varlock once in the repo, which layers .env.local over the schema by itself.
-// vars go to Varlock in its environment, which wins over both, and hide are left out of it.
-// Without a schema, Varlock does not run and there are no values. Its error is a repo file that
-// cannot be read; a Varlock that is missing or fails is Unread.
-func (t Tools) Values(ctx context.Context, vars map[string]string, hide []string) (Values, error) {
-	stored, err := Names(t.Repo)
-	if err != nil {
-		return Values{}, err
-	}
-	values := Values{Items: map[string]Value{}, Stored: stored}
+// Values runs Varlock once in the repo for t.Profile, which layers .env.local, and the profile's
+// files when the schema sets @currentEnv=$RIG_PROFILE, over the schema by itself.
+// hide are left out of Varlock's environment. Without a schema, Varlock does not run and there
+// are no values. It fails only when it cannot tell whether the schema is there; a Varlock that is
+// missing or fails is Unread.
+func (t Tools) Values(ctx context.Context, hide []string) (Values, error) {
+	values := Values{Items: map[string]Value{}}
 	if _, err := os.Stat(filepath.Join(t.Repo, Schema)); errors.Is(err, fs.ErrNotExist) {
 		values.NoSchema = true
 		return values, nil
 	} else if err != nil {
 		return Values{}, err
 	}
-	t.hide, t.add = hide, vars
+	t.hide = hide
 	// Never --agent, which redacts the values, and never Varlock's other output, which shows the
 	// first characters of sensitive ones.
-	out, stderr, runErr := t.run(ctx, nil, "varlock", "load", "--format", "json-full", "--skip-cache")
+	out, stderr, runErr := t.varlock(ctx, "load", "--format", "json-full", "--skip-cache")
 	var doc struct {
 		Config map[string]struct {
 			Value       json.RawMessage `json:"value"`
@@ -151,26 +164,28 @@ func (t Tools) Values(ctx context.Context, vars map[string]string, hide []string
 		values.Unread = runErr
 		return values, nil
 	case !parsed:
-		values.Unread = noJSON(stderr, runErr, t.InstallHint(Varlock))
+		values.Unread = noJSON(stderr, runErr, t.InstallHint(Varlock), t.Profile)
 		return values, nil
 	case len(doc.Errors.Root) > 0:
-		values.Unread = rootError(doc.Errors.Root)
+		values.Unread = rootError(doc.Errors.Root, t.Profile)
 		return values, nil
 	}
 	for name, item := range doc.Config {
-		if item.IsInternal || name == OnePasswordToken {
+		if item.IsInternal || isServiceToken(name) {
 			continue
 		}
-		value := Value{Sensitive: item.IsSensitive, Problem: doc.Errors.ConfigItems[name]}
+		// aqt-rig gave RIG_PROFILE itself, and the profile shows in output anyway; hidden, a
+		// profile named lin would hide every "lin" of the output.
+		value := Value{Sensitive: item.IsSensitive && name != ProfileVariable, Problem: doc.Errors.ConfigItems[name]}
 		if len(item.Value) > 0 {
-			value.Value, value.Set = text(item.Value), true
+			value.Value, value.Raw, value.Set = text(item.Value), item.Value, true
 		}
 		values.Items[name] = value
 	}
 	return values, nil
 }
 
-// text is a JSON value as a template shows it: a string as it is, a number or boolean as written.
+// text is a JSON value as a rendering shows it: a string as it is, a number or boolean as written.
 func text(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
@@ -179,12 +194,25 @@ func text(raw json.RawMessage) string {
 	return string(raw)
 }
 
+// Codegen has Varlock write the TypeScript types the schema in dir, a slash path of the repo, asks
+// for with @generateTsTypes. Its output can quote the schema, so the error says only that it failed.
+func (t Tools) Codegen(ctx context.Context, dir string) error {
+	_, stderr, err := t.varlock(ctx, "codegen", "--path", dir)
+	if err == nil || errors.Is(err, command.ErrNotFound) {
+		return err
+	}
+	if shimRefused(stderr) {
+		return fmt.Errorf("varlock codegen did not run: %w; %s", ErrNoMiseVersion, OrPin(t.InstallHint(Varlock), "in a mise file the profile links"))
+	}
+	return fmt.Errorf("varlock codegen failed (%w); run varlock codegen --path %s in the repo to see why", err, dir)
+}
+
 // Describe is the description .env.schema gives name, or nothing. Of `varlock explain` it reads
 // only the Description line, since the rest shows the first characters of a sensitive value.
 // Varlock exits 1 while the value is invalid, which is when it is asked for, so the exit code
 // says nothing here.
 func (t Tools) Describe(ctx context.Context, name string) string {
-	out, _, _ := t.run(ctx, nil, "varlock", "explain", name)
+	out, _, _ := t.varlock(ctx, "explain", name)
 	for line := range strings.Lines(string(bytes.TrimSpace(out))) {
 		if description, ok := strings.CutPrefix(strings.TrimSpace(line), "Description:"); ok {
 			return strings.TrimSpace(description)

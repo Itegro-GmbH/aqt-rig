@@ -28,9 +28,9 @@ import (
 type Tool string
 
 const (
-	Varlock Tool = "varlock"
-	Sops    Tool = "sops"
-	Node    Tool = "node"
+	Varlock    Tool = "varlock"
+	TypeScript Tool = "typescript"
+	Node       Tool = "node"
 )
 
 // InstallHint is how to get a pinned tool this machine lacks: aqt-rig tools downloads it when the
@@ -53,19 +53,14 @@ const downloadHint = "aqt-rig tools downloads one for this checkout"
 // MissingHint is how to get a pinned tool that is not on the tool path at all: the download of
 // aqt-rig tools where there is one, and otherwise another way to put it there.
 func (t Tools) MissingHint(tool Tool) string {
-	_, managed, _ := LoadOnePassword(t.Repo)
-	return missingHint(tool, t.needs(tool), managed, Downloads(HostOS(), runtime.GOARCH))
+	return missingHint(tool, t.needs(tool), Downloads(HostOS(), runtime.GOARCH))
 }
 
-func missingHint(tool Tool, needed, onePassword bool, downloads map[Tool]Asset) string {
-	switch hint := installHint(tool, needed, downloads); {
-	case hint != "" || !needed:
+func missingHint(tool Tool, needed bool, downloads map[Tool]Asset) string {
+	if hint := installHint(tool, needed, downloads); hint != "" || !needed {
 		return hint
-	case tool == Varlock && onePassword:
-		return "aqt-rig has no download of varlock for this machine, so put varlock " + varlockVersion + " itself on the tool path; the 1Password preset passes over a mise shim and any other version"
-	default:
-		return "aqt-rig has no download of " + string(tool) + " for this machine, so install one on the tool path, for example with mise"
 	}
+	return "aqt-rig has no download of " + string(tool) + " for this machine, so install one on the tool path, for example with mise"
 }
 
 // needs follows the rule aqt-rig tools uses to decide which tools to offer.
@@ -73,8 +68,8 @@ func (t Tools) needs(tool Tool) bool {
 	switch tool {
 	case Varlock:
 		return t.HasSchema()
-	case Sops:
-		return t.UsesSops()
+	case TypeScript:
+		return t.HasTSConfig()
 	case Node:
 		return false
 	}
@@ -85,8 +80,7 @@ func (t Tools) needs(tool Tool) bool {
 type Packing int
 
 const (
-	Bare Packing = iota
-	TarGz
+	TarGz Packing = iota
 	Zip
 )
 
@@ -119,18 +113,20 @@ type pinnedTool struct {
 }
 
 const (
-	varlockVersion = "1.25.0"
-	sopsVersion    = "3.13.3"
-	nodeVersion    = "26.14.0"
-	varlockRelease = "https://github.com/dmno-dev/varlock/releases/download/varlock%40" + varlockVersion + "/"
-	sopsRelease    = "https://github.com/getsops/sops/releases/download/v" + sopsVersion + "/"
-	nodeRelease    = "https://nodejs.org/dist/v" + nodeVersion + "/"
+	varlockVersion    = "1.25.0"
+	typescriptVersion = "7.0.2"
+	nodeVersion       = "26.14.0"
+	varlockRelease    = "https://github.com/dmno-dev/varlock/releases/download/varlock%40" + varlockVersion + "/"
+	typescriptRelease = "https://github.com/microsoft/typescript-go/releases/download/typescript%2Fv" + typescriptVersion + "/"
+	nodeRelease       = "https://nodejs.org/dist/v" + nodeVersion + "/"
 )
 
 // The sums are those of each release's own checksum file: checksums.txt of
 // github.com/dmno-dev/varlock/releases/tag/varlock@1.25.0 (its SHA256SUMS.txt lists only the
-// native helpers), sops-v3.13.3.checksums.txt of github.com/getsops/sops/releases/tag/v3.13.3,
-// and SHASUMS256.txt of nodejs.org/dist/v26.14.0, the latest LTS release on 2026-12-05.
+// native helpers), and SHASUMS256.txt of nodejs.org/dist/v26.14.0, the latest LTS release on
+// 2026-12-05. TypeScript publishes no checksum file: its sums are the digests GitHub gives the
+// assets of github.com/microsoft/typescript-go/releases/tag/typescript/v7.0.2, the latest 7.0
+// release on 2026-12-10, which match the integrity npm records for the same tarballs.
 var pinned = map[Tool]pinnedTool{
 	Varlock: {version: varlockVersion, assets: map[string]Asset{
 		"linux/amd64":      {varlockRelease + "varlock-linux-x64.tar.gz", "46c8bc6bce98878afe70ec3bfe16c8b56cd48a41687ea5418c8ec88844c0d073", 42786566, TarGz, ""},
@@ -141,15 +137,15 @@ var pinned = map[Tool]pinnedTool{
 		"darwin/arm64":     {varlockRelease + "varlock-macos-arm64.tar.gz", "7d75d56356537f12f7d52bc5f0a4318936e6d1699df3bc9c733825ad9de00d19", 30762460, TarGz, ""},
 		"windows/amd64":    {varlockRelease + "varlock-win-x64.zip", "a53007f5840a2a2b30993688aed70f87f48e55775f9d9030c28b91cd27414759", 42299246, Zip, ""},
 	}},
-	Sops: {version: sopsVersion, assets: map[string]Asset{
-		"linux/amd64":      {sopsRelease + "sops-v3.13.3.linux.amd64", "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b", 52121762, Bare, ""},
-		"linux/arm64":      {sopsRelease + "sops-v3.13.3.linux.arm64", "53b0abacd38ef1b12a66d6c100956691b9cefce018d91f81e73ddf7438b94d77", 48300194, Bare, ""},
-		"linux-musl/amd64": {sopsRelease + "sops-v3.13.3.linux.amd64", "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b", 52121762, Bare, ""},
-		"linux-musl/arm64": {sopsRelease + "sops-v3.13.3.linux.arm64", "53b0abacd38ef1b12a66d6c100956691b9cefce018d91f81e73ddf7438b94d77", 48300194, Bare, ""},
-		"darwin/amd64":     {sopsRelease + "sops-v3.13.3.darwin.amd64", "42162d5cef10b74fcf80a045a70e658d7ce6e63d6ea1be6f347e44015714468d", 53674896, Bare, ""},
-		"darwin/arm64":     {sopsRelease + "sops-v3.13.3.darwin.arm64", "b97c0d434aab577dc40310e8d22ff9e45eef4c80638ab978daae9b4681c59286", 50168146, Bare, ""},
-		"windows/amd64":    {sopsRelease + "sops-v3.13.3.amd64.exe", "a4a9a398858fe8b2ef72d9686d930bf7c5cece9be74ad83ac3b53cfdd70e6b1c", 53497856, Bare, ""},
-		"windows/arm64":    {sopsRelease + "sops-v3.13.3.arm64.exe", "7f936a0d08edbeba3eb8f50bad1fe71eba83a140a80dfd17051f3bdb4facb08a", 48963072, Bare, ""},
+	TypeScript: {version: typescriptVersion, assets: map[string]Asset{
+		"linux/amd64":      typescriptAsset("linux-x64", "7ecad6f67377e831856367ab062ef394f21506a611405bf8ac0ff039348637d3", 9669334),
+		"linux/arm64":      typescriptAsset("linux-arm64", "c83d931ac9dd7549cde6e71246aa9d6a9812843023df3e277fe3b5dcf41dd0ea", 8900516),
+		"linux-musl/amd64": typescriptAsset("linux-x64", "7ecad6f67377e831856367ab062ef394f21506a611405bf8ac0ff039348637d3", 9669334),
+		"linux-musl/arm64": typescriptAsset("linux-arm64", "c83d931ac9dd7549cde6e71246aa9d6a9812843023df3e277fe3b5dcf41dd0ea", 8900516),
+		"darwin/amd64":     typescriptAsset("darwin-x64", "eba158cb54050f723d5ff781438f33de5640054440bb4f2bd170cfe9bc2eb551", 10057523),
+		"darwin/arm64":     typescriptAsset("darwin-arm64", "902e2fe1cf0799198ef902c6b8c310a450fef629a6baba41d45641ef75c04ebd", 9270373),
+		"windows/amd64":    typescriptAsset("win32-x64", "61fc4e141d2bc687db580e71bbfa63b9c209f0310645d82ca1b457eb3a24fd19", 9776626),
+		"windows/arm64":    typescriptAsset("win32-arm64", "0a73534e6ee50cdbb2a29ac48657ca0ad13cf0f424cf63808e4df7baeb87b8be", 8900840),
 	}},
 	Node: {version: nodeVersion, assets: map[string]Asset{
 		"linux/amd64":      nodeAsset("linux-x64", "a7fa9204c3f21869de0e3e6658ad8fbd119ade99de373d5791c3b72a7f34341c", 63855950),
@@ -170,6 +166,17 @@ func nodeAsset(platform, sha256 string, size int64) Asset {
 		return Asset{nodeRelease + "node-v" + nodeVersion + "-" + platform + ".zip", sha256, size, Zip, folder + "node.exe"}
 	}
 	return Asset{nodeRelease + "node-v" + nodeVersion + "-" + platform + ".tar.gz", sha256, size, TarGz, folder + "bin/node"}
+}
+
+// typescriptAsset is the npm package of TypeScript's compiler for platform, as its GitHub release
+// holds it: tsc sits in package/lib beside the lib.*.d.ts files it reads from there. The Linux
+// program is static, so the musl systems take it too.
+func typescriptAsset(platform, sha256 string, size int64) Asset {
+	program := "package/lib/tsc"
+	if strings.HasPrefix(platform, "win32-") {
+		program += ".exe"
+	}
+	return Asset{typescriptRelease + "typescript-" + platform + ".tgz", sha256, size, TarGz, program}
 }
 
 // Downloads are the pinned tools' assets for one OS and architecture. A tool without one there
@@ -284,12 +291,6 @@ func needs(tool Tool) string {
 }
 
 func (t Tools) install(ctx context.Context, client *http.Client, tool Tool, asset Asset) error {
-	if client == nil {
-		return errors.New("this build cannot download")
-	}
-	if u, err := url.Parse(asset.URL); err != nil || u.Scheme != "https" {
-		return fmt.Errorf("refusing to download %s, which is not an HTTPS URL", asset.URL)
-	}
 	dir := t.folder(tool)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return err
@@ -320,12 +321,27 @@ func (t Tools) install(ctx context.Context, client *http.Client, tool Tool, asse
 	return os.Rename(staging, dir)
 }
 
-func fetch(ctx context.Context, client *http.Client, asset Asset, to io.Writer) error {
-	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+// Found says whether raw answers 200 OK, asked as a download is. It reads none of the body.
+func Found(ctx context.Context, client *http.Client, raw string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
+	resp, err := get(ctx, client, raw)
 	if err != nil {
 		return err
+	}
+	return resp.Body.Close()
+}
+
+func get(ctx context.Context, client *http.Client, raw string) (*http.Response, error) {
+	if client == nil {
+		return nil, errors.New("this build cannot download")
+	}
+	if u, err := url.Parse(raw); err != nil || u.Scheme != "https" {
+		return nil, fmt.Errorf("refusing to download %s, which is not an HTTPS URL", raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
 	}
 	httpsOnly := *client
 	httpsOnly.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -339,12 +355,23 @@ func fetch(ctx context.Context, client *http.Client, asset Asset, to io.Writer) 
 	}
 	resp, err := httpsOnly.Do(req)
 	if err != nil {
-		return fmt.Errorf("download: %w", err)
+		return nil, fmt.Errorf("download: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download %s: %s", raw, resp.Status)
+	}
+	return resp, nil
+}
+
+func fetch(ctx context.Context, client *http.Client, asset Asset, to io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	resp, err := get(ctx, client, asset.URL)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s: %s", asset.URL, resp.Status)
-	}
 	sum := sha256.New()
 	size, err := io.Copy(io.MultiWriter(to, sum), io.LimitReader(resp.Body, asset.Size+1))
 	if err != nil {
@@ -365,8 +392,6 @@ func unpack(download string, packing Packing, dir, program string) error {
 	staged := filepath.Join(dir, filepath.FromSlash(program))
 	var err error
 	switch packing {
-	case Bare:
-		err = os.Rename(download, staged)
 	case TarGz:
 		err = untar(download, dir)
 	case Zip:

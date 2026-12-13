@@ -1,15 +1,17 @@
 package rigts
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/Aquitano/aqt-rig/internal/config"
@@ -24,27 +26,25 @@ var helper string
 //go:embed status.ts
 var statusType string
 
+//go:embed plan.ts
+var planTypes string
+
 // HelperFile is the module rig.ts and its modules import rig() and module() from.
 const HelperFile = ".rig/aqt-rig.ts"
 
 const helperHeader = "// Written by aqt-rig for an editor and tsc from aqt-rig's own helpers and .env.schema. Do not\n" +
 	"// edit or commit it: rig.ts runs with the helpers built into aqt-rig.\n\n"
 
-// WriteHelper writes .rig/aqt-rig.ts and the folder helpers, and says whether one changed.
-func WriteHelper(ctx context.Context, repo string) (bool, error) {
-	text, err := Helper(repo)
+// WriteHelper writes .rig/aqt-rig.ts with the value types given, and says whether it changed.
+func WriteHelper(ctx context.Context, repo string, types ValueTypes) (bool, error) {
+	text, err := Helper(ctx, repo, types)
 	if err != nil {
 		return false, err
 	}
 	if err := insideRepo(repo, filepath.Dir(filepath.FromSlash(HelperFile))); err != nil {
 		return false, err
 	}
-	changed, err := writeIfChanged(filepath.Join(repo, filepath.FromSlash(HelperFile)), []byte(text))
-	if err != nil {
-		return changed, err
-	}
-	folders, err := writeFolderHelpers(ctx, repo)
-	return changed || folders, err
+	return writeIfChanged(filepath.Join(repo, filepath.FromSlash(HelperFile)), []byte(text))
 }
 
 // insideRepo fails when dir, a folder of the repo, is a link that leads out of it.
@@ -61,93 +61,107 @@ func insideRepo(repo, dir string) error {
 		return err
 	}
 	if rel, err := filepath.Rel(root, resolved); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%s leads outside the repo, to %s; aqt-rig build writes %s only inside the repo", filepath.ToSlash(dir), resolved, HelperFile)
+		return fmt.Errorf("%s leads outside the repo, to %s; aqt-rig writes %s only inside the repo", filepath.ToSlash(dir), resolved, HelperFile)
 	}
 	return nil
 }
 
-// Helper is the text of .rig/aqt-rig.ts for the repo: the helpers, and Vars, which allows the
-// names .env.schema declares with their types.
-func Helper(repo string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(repo, secrets.Schema))
-	if err != nil && !os.IsNotExist(err) {
-		return "", err
+// served is the module the build serves for "aqt-rig": the helper and the status and plan types.
+// What Helper adds for the repo is types only, which the build removes.
+var served = helper + statusType + planTypes
+
+// Helper is the text of .rig/aqt-rig.ts for the repo: the helper, and the types written from the
+// repo: those of its values, RepoPath from its files, SkillName from its skills.
+func Helper(ctx context.Context, repo string, types ValueTypes) (string, error) {
+	files, err := repoFiles(ctx, repo)
+	if err != nil {
+		return "", fmt.Errorf("list the files of the repo: %w", err)
 	}
-	var vars strings.Builder
-	vars.WriteString("\n/** Values for templates. A profile's vars win over .env.local on its machines. */\nexport interface Vars {\n")
-	declared := schemaItems(string(data))
-	if data == nil {
-		vars.WriteString("  readonly [name: string]: string | number | boolean;\n")
-	}
-	for _, item := range declared {
-		if item.description != "" {
-			fmt.Fprintf(&vars, "  /** %s */\n", strings.ReplaceAll(item.description, "*/", `*\/`))
-		}
-		fmt.Fprintf(&vars, "  readonly %s?: %s;\n", item.name, item.tsType)
-	}
-	vars.WriteString("}\n")
-	vars.WriteString("\n/** The skills in skills.source of rig.yaml. */\nexport type SkillName = " + skillUnion(repo) + ";\n")
-	return helperHeader + helper + statusType + vars.String(), nil
+	var tail strings.Builder
+	tail.WriteString("\n// ---- Written for this repo: from .env.schema, the repo's files and the skills. ----\n")
+	tail.WriteString(types.declarations())
+	tail.WriteString("\n/** The files and folders of the repo. */\nexport type RepoPath = " + sourceUnion(files) + ";\n")
+	tail.WriteString("\n/** The skills in skills.source of rig.yaml. */\nexport type SkillName = " + skillUnion(repo) + ";\n")
+	return helperHeader + served + tail.String(), nil
 }
 
-type schemaItem struct {
-	name, description, tsType string
+const (
+	// typesSchema is the schema aqt-rig gives Varlock. It imports .env.schema and asks for its
+	// types in typesFile, which auto=false keeps a plain varlock load from writing.
+	typesSchema     = ".rig/varlock/.env.schema"
+	typesFile       = ".rig/varlock-types.d.ts"
+	typesSchemaText = "# Written by aqt-rig, so that varlock codegen --path .rig/varlock/ writes the types of\n" +
+		"# .env.schema for .rig/aqt-rig.ts. Do not edit or commit it.\n" +
+		"# @import(../../.env.schema)\n" +
+		"# @generateTsTypes(path=../varlock-types.d.ts, auto=false)\n" +
+		"# ---\n"
+)
+
+// ValueTypes are the types of the values .env.schema declares, for the helper. The zero value is a
+// repo without values.
+type ValueTypes struct {
+	// publicNames is a TypeScript union, "never" for a schema with no public names.
+	publicNames string
+	// Loose says why Varlock wrote no types, so that the helper allows every name as public text.
+	Loose error
 }
 
 var (
-	itemLine = regexp.MustCompile(`^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=`)
-	typeWord = regexp.MustCompile(`@type=([a-zA-Z]+)(?:\(([^)]*)\))?`)
+	publicSchema = regexp.MustCompile(`interface PublicTypedEnvSchema extends Readonly<(Pick<\w+, ([^>]*)>|Record<string, never>)>`)
+	quotedName   = regexp.MustCompile(`'([^']+)'`)
 )
 
-// schemaItems reads the names .env.schema declares, with the description and type of the
-// comment block above each. It reads the subset of @env-spec the TypeScript types need.
-func schemaItems(schema string) []schemaItem {
-	var items []schemaItem
-	var description, tsType string
-	for _, line := range strings.Split(strings.ReplaceAll(schema, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == "" || trimmed == "# ---":
-			description, tsType = "", ""
-		case strings.HasPrefix(trimmed, "#"):
-			comment := strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
-			if m := typeWord.FindStringSubmatch(comment); m != nil {
-				tsType = tsTypeOf(m[1], m[2])
-			}
-			if !strings.HasPrefix(comment, "@") && description == "" {
-				description = comment
-			}
-		default:
-			if m := itemLine.FindStringSubmatch(trimmed); m != nil {
-				items = append(items, schemaItem{name: m[1], description: description, tsType: or(tsType, "string")})
-			}
-			description, tsType = "", ""
+// GenerateTypes has Varlock write the types of the values .env.schema declares, as Varlock decides
+// their type, sensitivity and whether a machine may leave them unset.
+func GenerateTypes(ctx context.Context, tools secrets.Tools) ValueTypes {
+	if !tools.HasSchema() {
+		return ValueTypes{}
+	}
+	for _, dir := range []string{".rig", path.Dir(typesSchema)} {
+		if err := insideRepo(tools.Repo, filepath.FromSlash(dir)); err != nil {
+			return ValueTypes{Loose: err}
 		}
 	}
-	return items
+	generated := filepath.Join(tools.Repo, filepath.FromSlash(typesFile))
+	// Gone first, so a failed run leaves no types of an older schema to read.
+	if err := os.Remove(generated); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return ValueTypes{Loose: err}
+	}
+	if _, err := writeIfChanged(filepath.Join(tools.Repo, filepath.FromSlash(typesSchema)), []byte(typesSchemaText)); err != nil {
+		return ValueTypes{Loose: err}
+	}
+	if err := tools.Codegen(ctx, path.Dir(typesSchema)+"/"); err != nil {
+		return ValueTypes{Loose: err}
+	}
+	data, err := os.ReadFile(generated)
+	if err != nil {
+		return ValueTypes{Loose: fmt.Errorf("varlock codegen wrote no %s: %w", typesFile, err)}
+	}
+	found := publicSchema.FindStringSubmatch(string(data))
+	if found == nil {
+		return ValueTypes{Loose: fmt.Errorf("%s holds no PublicTypedEnvSchema, so the version of varlock writes types aqt-rig cannot read", typesFile)}
+	}
+	var public []string
+	for _, name := range quotedName.FindAllStringSubmatch(found[2], -1) {
+		public = append(public, name[1])
+	}
+	return ValueTypes{publicNames: stringUnion(public)}
 }
 
-func tsTypeOf(name, args string) string {
-	switch name {
-	case "number", "port":
-		return "number"
-	case "boolean":
-		return "boolean"
-	case "enum":
-		var options []string
-		for _, option := range strings.Split(args, ",") {
-			options = append(options, strconv.Quote(strings.Trim(strings.TrimSpace(option), `"'`)))
-		}
-		return strings.Join(options, " | ")
+// declarations are the TypeScript of the values: the types Varlock wrote, every name as public
+// text when it wrote none, and no name without .env.schema.
+func (v ValueTypes) declarations() string {
+	switch {
+	case v.publicNames != "":
+		return "\nimport type { CoercedEnvSchema } from \"./" + path.Base(typesFile) + "\";\n" +
+			"/** The values Varlock may show. */\n" +
+			"type PublicNames = " + v.publicNames + ";\n" +
+			"type Env = EnvOf<CoercedEnvSchema, PublicNames>;\n"
+	case v.Loose != nil:
+		return "\n/** Varlock wrote no types for .env.schema, so every name is allowed as public text. */\n" +
+			"type Env = { readonly [name: string]: Var<string> & OptionalVar<string> };\n"
 	}
-	return "string"
-}
-
-func or(value, fallback string) string {
-	if value == "" {
-		return fallback
-	}
-	return value
+	return "\n/** The repo has no .env.schema, so it declares no value. */\ntype Env = {};\n"
 }
 
 // skillUnion is the union of the skill names found where a skills source may be, or string when
@@ -161,9 +175,14 @@ func skillUnion(repo string) string {
 	if len(names) == 0 {
 		return "string"
 	}
+	return stringUnion(names)
+}
+
+func stringUnion(names []string) string {
 	quoted := make([]string, len(names))
 	for i, name := range names {
-		quoted[i] = strconv.Quote(name)
+		literal, _ := json.Marshal(name)
+		quoted[i] = string(literal)
 	}
-	return strings.Join(quoted, " | ")
+	return cmp.Or(strings.Join(quoted, " | "), "never")
 }

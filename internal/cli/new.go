@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,74 +11,57 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Aquitano/aqt-rig/internal/apply"
+	"github.com/Aquitano/aqt-rig/internal/command"
 	"github.com/Aquitano/aqt-rig/internal/config"
-	"github.com/Aquitano/aqt-rig/internal/secrets"
+	"github.com/Aquitano/aqt-rig/internal/skills"
+	rigskill "github.com/Aquitano/aqt-rig/skills"
+)
+
+type skillInstall string
+
+const (
+	skillLocal  skillInstall = "local"
+	skillGlobal skillInstall = "global"
+	skillNone   skillInstall = "none"
 )
 
 // newOptions are everything new writes differently. The flags and the defaults fill them, and at
 // a terminal the form asks for the rest.
 type newOptions struct {
-	secrets        secretsSource
-	onePasswordRef string
-	// agents get the shared skills, as names of agentChoices.
-	agents   []string
-	prePush  bool
+	// agents are the coding agents the example sets up, of agentChoices.
+	agents  []string
+	prePush bool
+	// values says the repo holds values, which .env.schema declares for Varlock.
+	values   bool
 	workflow bool
+	skill    skillInstall
 	// release is the version of this aqt-rig, which the workflow downloads; "" for a build that
 	// is no release.
 	release string
 }
 
-// secretsSource is where the values every machine shares come from.
-type secretsSource string
-
-const (
-	secretsSOPS        secretsSource = "sops"
-	secretsOnePassword secretsSource = "1password"
-	secretsNone        secretsSource = "none"
-)
-
-// agentChoice is an agent new offers, and its skills folder when it is not ~/.<name>/skills.
-type agentChoice struct {
-	name, dir string
-}
-
-var agentChoices = []agentChoice{
-	{"claude", ""}, {"agents", ""}, {"opencode", "~/.config/opencode/skills"}, {"codex", "~/.codex/skills"},
-}
+var agentChoices = []string{"claude", "codex", "opencode"}
 
 func defaultNewOptions(release string) newOptions {
-	return newOptions{
-		secrets: secretsSOPS,
-		agents:  []string{"claude", "agents"}, prePush: true, release: release,
-	}
-}
-
-// releaseVersion is the version a GitHub release of this aqt-rig has, or "" for a build that is
-// no release, such as dev or a version with a suffix.
-func releaseVersion(described string) string {
-	version, _, _ := strings.Cut(described, " ")
-	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(version) {
-		return ""
-	}
-	return version
+	return newOptions{agents: []string{"claude", "codex"}, prePush: true, skill: skillLocal, release: release}
 }
 
 // newFlags are new's flags. Set says which of them were given.
 type newFlags struct {
-	secrets, onePasswordRef string
-	agents                  []string
-	prePush, workflow, yes  bool
+	agents                         []string
+	skill                          string
+	prePush, values, workflow, yes bool
 }
 
 func newCommand(sys *System, g *globals) *cobra.Command {
 	var f newFlags
 	cmd := &cobra.Command{
-		Use:   "new [<dir>]",
-		Short: "Start a config repository from the example",
-		Args:  cobra.MaximumNArgs(1),
+		Use:     "new [<dir>]",
+		Short:   "Start a config repository from the example",
+		Example: "aqt-rig new ~/.dotfiles",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			o, err := f.options(cmd, releaseVersion(sys.Version))
+			o, err := f.options(cmd, config.ReleaseVersion(sys.Version))
 			if err != nil {
 				return fail(ExitUsage, err)
 			}
@@ -100,19 +82,16 @@ func newCommand(sys *System, g *globals) *cobra.Command {
 					return fail(ExitFailed, err)
 				}
 			}
-			if o.secrets == secretsOnePassword {
-				if _, err := secrets.OnePasswordReference(o.onePasswordRef); err != nil {
-					return fail(ExitUsage, fmt.Errorf("--onepassword-probe: %w", err))
-				}
-			} else if cmd.Flags().Changed("onepassword-probe") {
-				return fail(ExitUsage, errors.New("--onepassword-probe is for --secrets 1password"))
-			}
 			branch, err := writeExample(cmd.Context(), dir, o, runtimeFor(sys))
 			if err != nil {
 				return fail(ExitFailed, err)
 			}
+			g.result = setupResult{Repo: dir, Branch: branch}
 			p := g.printer(sys)
 			p.line(apply.OK, "new", "example config repository in "+dir+", branch "+branch)
+			if err := finishNewSkill(sys, p, o.skill); err != nil {
+				return fail(ExitFailed, err)
+			}
 			for i, line := range nextSteps(sys, g, dir) {
 				p.line(apply.Info, pick(i == 0, "next", ""), line)
 			}
@@ -120,33 +99,47 @@ func newCommand(sys *System, g *globals) *cobra.Command {
 		},
 	}
 	flags := cmd.Flags()
-	flags.StringVar(&f.secrets, "secrets", "", "where shared secrets come from, sops, 1password or none (default sops)")
-	flags.StringVar(&f.onePasswordRef, "onepassword-probe", "", "existing op://vault/item/field to check when connecting; never a secret value")
-	flags.StringSliceVar(&f.agents, "agents", nil, "the agents that get the shared skills, of claude, agents, opencode and codex (default claude,agents)")
+	flags.StringSliceVar(&f.agents, "agents", nil, "the coding agents that get the instructions and the shared skills, of claude, codex and opencode (default claude,codex)")
 	flags.BoolVar(&f.prePush, "pre-push", true, "a git hook that refuses a push whose rig.ts does not build")
+	flags.BoolVar(&f.values, "values", false, "the repo holds values or secrets, such as a git email or a token, which aqt-rig reads with Varlock: write .env.schema with an example")
 	flags.BoolVar(&f.workflow, "workflow", false, "write a GitHub Actions workflow that checks the config with this aqt-rig's release")
+	flags.StringVar(&f.skill, "skill", "", "where to install the aqt-rig agent skill: local, global or none (default local)")
 	flags.BoolVar(&f.yes, "yes", false, "take the flags and the defaults without asking, also at a terminal")
 	return cmd
+}
+
+func finishNewSkill(sys *System, p printer, choice skillInstall) error {
+	switch choice {
+	case skillLocal:
+		p.line(apply.OK, "skill", fmt.Sprintf("%s/%s: installed (%s)", config.DefaultSkillSource, rigskill.Name, skills.VersionTag(sys.Version)))
+	case skillGlobal:
+		results, err := skills.InstallGlobal(sys.Home, sys.Version)
+		printSkillResults(p, results)
+		if err != nil {
+			return err
+		}
+	case skillNone:
+	}
+	return nil
 }
 
 // options checks the flags and turns them into the options, with the defaults for the rest.
 func (f newFlags) options(cmd *cobra.Command, release string) (newOptions, error) {
 	o := defaultNewOptions(release)
 	given := cmd.Flags().Changed
-	if err := choose(&o.secrets, f.secrets, secretsSOPS, secretsOnePassword, secretsNone); err != nil {
-		return o, fmt.Errorf("--secrets: %w", err)
-	}
-	o.onePasswordRef = strings.TrimSpace(f.onePasswordRef)
 	if given("agents") {
 		o.agents = nil
 		for _, name := range f.agents {
-			if !slices.ContainsFunc(agentChoices, func(a agentChoice) bool { return a.name == name }) {
-				return o, fmt.Errorf("--agents: %s is none of claude, agents, opencode, codex", name)
+			if !slices.Contains(agentChoices, name) {
+				return o, fmt.Errorf("--agents: %s is none of claude, codex, opencode", name)
 			}
 			o.agents = append(o.agents, name)
 		}
 	}
-	o.prePush, o.workflow = f.prePush, f.workflow
+	o.prePush, o.values, o.workflow = f.prePush, f.values, f.workflow
+	if err := choose(&o.skill, f.skill, skillLocal, skillGlobal, skillNone); err != nil {
+		return o, fmt.Errorf("--skill: %w", err)
+	}
 	if o.workflow && o.release == "" {
 		return o, errors.New("--workflow downloads this aqt-rig's release, and this build is none; use a released aqt-rig")
 	}
@@ -176,7 +169,7 @@ func nextSteps(sys *System, g *globals, dir string) []string {
 	if !copyable(dir, sys.Home) {
 		return []string{"a path holds a line break, so type aqt-rig apply --dry-run and then aqt-rig init by hand, with --repo" + pick(g.homeFlag(sys) == "", "", " and --home"), last}
 	}
-	flags := " --repo " + shellArg(dir) + g.homeFlag(sys)
+	flags := " --repo " + command.ShellArg(dir) + g.homeFlag(sys)
 	setUp := [2]string{"aqt-rig init" + flags, "sets this machine up, remembers this repo, and turns the hourly timer on"}
 	if system, err := config.CurrentOS(); err == nil && timerUsable(sys, system) != nil {
 		setUp = [2]string{"aqt-rig init" + flags + " --no-timer", "sets this machine up and remembers this repo"}

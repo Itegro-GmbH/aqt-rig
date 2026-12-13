@@ -7,13 +7,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Aquitano/aqt-rig/internal/git"
+	"github.com/Aquitano/aqt-rig/internal/rigtest"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(rigtest.Run(m, "")) //nolint:forbidigo // A test binary has no main to return the code to.
+}
 
 // newRepo makes an empty checkout with a git config of its own and the given remote.
 func newRepo(t *testing.T, remote string, config ...string) git.Repo {
@@ -145,12 +152,19 @@ func TestSSHRunsInBatchModeWithTheOwnersCommand(t *testing.T) {
 	}
 }
 
-// InProgress names each operation by the file git leaves in its folder while it is under way.
-func TestInProgressNamesEachOperationByItsMarker(t *testing.T) {
+// Checkout names each operation by the file git leaves in its folder while it is under way, and
+// the branch before its first commit, which has no HEAD commit yet.
+func TestCheckoutNamesEachOperationByItsMarker(t *testing.T) {
 	r := newRepo(t, "https://example.test/repo.git")
 	ctx := context.Background()
-	if op, err := r.InProgress(ctx); err != nil || op != git.NoOperation {
-		t.Fatalf("a clean repo: %q, %v", op, err)
+	if c, err := r.Checkout(ctx); err != nil || c.Operation != git.NoOperation || c.Branch == "" || c.Head != "" {
+		t.Fatalf("a repo before its first commit: %+v, %v", c, err)
+	}
+	if out, err := exec.Command("git", "-C", r.Dir, "commit", "-q", "--allow-empty", "-m", "base").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v %s", err, out)
+	}
+	if c, err := r.Checkout(ctx); err != nil || c.Head != git.Head(ctx, r.Dir) || c.Head == "" {
+		t.Fatalf("after the first commit: %+v, %v", c, err)
 	}
 	for marker, want := range map[string]git.Operation{
 		"MERGE_HEAD": git.Merge, "rebase-merge": git.Rebase, "rebase-apply": git.Rebase,
@@ -160,8 +174,8 @@ func TestInProgressNamesEachOperationByItsMarker(t *testing.T) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if op, err := r.InProgress(ctx); err != nil || op != want {
-			t.Errorf("with %s: %q, %v; want %q", marker, op, err, want)
+		if c, err := r.Checkout(ctx); err != nil || c.Operation != want {
+			t.Errorf("with %s: %q, %v; want %q", marker, c.Operation, err, want)
 		}
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
@@ -195,5 +209,183 @@ func TestInIndexReportsAnIndexItCannotRead(t *testing.T) {
 	}
 	if in, err := repo.InIndex(context.Background(), "a"); err == nil {
 		t.Errorf("InIndex of a broken index = %v, nil; want an error", in)
+	}
+}
+
+// Git reads a path from standard input differently when it starts with a quote, ends in a
+// carriage return or holds a line break: each must still name its own file.
+func TestDeparturesComparesAFileWhoseNameGitWouldReadDifferently(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows allows none of these names")
+	}
+	names := []string{"plain", `"plain"`, "plain\r", "pla\nin", ` plain `, `pl\ain`, "plä-in"}
+	repo := newRepo(t, "")
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(repo.Dir, name), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "--no-gpg-sign", "-m", "odd names"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo.Dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if departed, err := repo.Departures(context.Background(), names); err != nil || len(departed) != 0 {
+		t.Fatalf("a clean checkout: %v, %v", departed, err)
+	}
+	for _, name := range names[1:] {
+		path := filepath.Join(repo.Dir, name)
+		if err := os.WriteFile(path, []byte("changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		departed, err := repo.Departures(context.Background(), names)
+		if err != nil || len(departed) != 1 || departed[0].File != name {
+			t.Errorf("with %q changed: %v, %v", name, departed, err)
+		}
+		if err := os.WriteFile(path, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDeparturesReadsTheConfigFolderInsideACheckout(t *testing.T) {
+	repo := newRepo(t, "")
+	dir := filepath.Join(repo.Dir, "example")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for file, contents := range map[string]string{
+		"rig.ts": "outer\n", "example/rig.ts": "inner\r\n", ".gitattributes": "example/*.ts text eol=lf\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo.Dir, file), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "nested config"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo.Dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	config := git.Repo{Dir: dir}
+	if departed, err := config.Departures(t.Context(), []string{"rig.ts"}); err != nil || len(departed) != 0 {
+		t.Fatalf("clean config: %v, %v", departed, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rig.ts"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if departed, err := config.Departures(t.Context(), []string{"rig.ts"}); err != nil || len(departed) != 1 || departed[0].How != git.NotAsHead {
+		t.Errorf("edited config: %v, %v", departed, err)
+	}
+}
+
+// A file HEAD holds whose folder is now a file is not on disk, like one that was deleted.
+func TestDeparturesNamesAFileWhoseFolderIsNowAFile(t *testing.T) {
+	repo := newRepo(t, "")
+	if err := os.MkdirAll(filepath.Join(repo.Dir, "opt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo.Dir, "opt", "optional.ts"), []byte("export {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "--no-gpg-sign", "-m", "optional"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo.Dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(repo.Dir, "opt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo.Dir, "opt"), []byte("a file now\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	departed, err := repo.Departures(context.Background(), []string{"opt/optional.ts"})
+	if err != nil || len(departed) != 1 || departed[0].File != "opt/optional.ts" || departed[0].How != git.NotAsHead {
+		t.Errorf("departed = %v, %v; want opt/optional.ts as not as HEAD", departed, err)
+	}
+}
+
+// A folder input may hold more files than one command line takes.
+func TestDeparturesComparesAFolderOfManyFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the long paths that fill a command line here are longer than Windows allows a path to be")
+	}
+	repo := newRepo(t, "")
+	folder := filepath.Join(repo.Dir, "conf", strings.Repeat("d", 120))
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 9000 {
+		name := filepath.Join(folder, strings.Repeat("f", 120)+"-"+strconv.Itoa(i))
+		if err := os.WriteFile(name, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "many files"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo.Dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	departed, err := repo.Departures(context.Background(), []string{"conf"})
+	if err != nil || len(departed) != 0 {
+		t.Fatalf("a clean folder of 9,000 files: %d departed, %v", len(departed), err)
+	}
+}
+
+// git check-ignore refuses a path inside a submodule, so a folder input that holds a populated
+// one must still hold back, and still name the rule of a file beside it that git ignores.
+func TestDeparturesNamesAFileInASubmoduleAndTheRuleOfAnIgnoredOne(t *testing.T) {
+	sub := newRepo(t, "")
+	repo := newRepo(t, "")
+	gitIn := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sub.Dir, "tool"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(sub.Dir, "add", "-A")
+	gitIn(sub.Dir, "commit", "-q", "--no-gpg-sign", "-m", "tool")
+	if err := os.WriteFile(filepath.Join(repo.Dir, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(repo.Dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.Dir, "vendor/sub")
+	gitIn(repo.Dir, "add", "-A")
+	gitIn(repo.Dir, "commit", "-q", "--no-gpg-sign", "-m", "vendor")
+	if err := os.WriteFile(filepath.Join(repo.Dir, "vendor", "build.log"), []byte("built\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	departed, err := repo.Departures(context.Background(), []string{"vendor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log, tool *git.Departed
+	for i, d := range departed {
+		switch d.File {
+		case "vendor/build.log":
+			log = &departed[i]
+		case "vendor/sub/tool":
+			tool = &departed[i]
+		}
+	}
+	if log == nil || log.IgnoredBy == nil || log.IgnoredBy.String() != ".gitignore:1 (*.log)" {
+		t.Errorf("departed = %+v; want vendor/build.log ignored by .gitignore:1 (*.log)", departed)
+	}
+	if tool == nil || tool.How != git.NotInHead || tool.IgnoredBy != nil {
+		t.Errorf("departed = %+v; want vendor/sub/tool not in HEAD, with no rule", departed)
+	}
+}
+
+// git reads :(literal,icase).env.local as a file of that name while GIT_LITERAL_PATHSPECS is set.
+func TestUnignoredFindsAFileWhileTheEnvironmentMakesPathspecsLiteral(t *testing.T) {
+	repo := newRepo(t, "")
+	if err := os.WriteFile(filepath.Join(repo.Dir, ".ENV.local"), []byte("A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_LITERAL_PATHSPECS", "1")
+	found, err := repo.Unignored(context.Background(), []string{".env.local"})
+	if err != nil || len(found) != 1 || found[0].Path != ".ENV.local" || found[0].Tracked {
+		t.Errorf("Unignored = %+v, %v; want .ENV.local untracked", found, err)
 	}
 }

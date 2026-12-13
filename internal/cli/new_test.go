@@ -12,18 +12,23 @@ import (
 
 	"github.com/Aquitano/aqt-rig/internal/cli"
 	"github.com/Aquitano/aqt-rig/internal/config"
+	"github.com/Aquitano/aqt-rig/internal/rigts"
 )
 
-// agentsOf names the agents a new repo links skills into, with their folders as written.
-func agentsOf(t *testing.T, dir string) []string {
+func skillFoldersOfLin(t *testing.T, dir string) []string {
 	t.Helper()
-	skills, err := config.LoadSkills(dir)
+	built, err := rigts.Runtime{Home: t.TempDir()}.Evaluate(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(config.UsePlan(dir, built))
+	skills, err := config.LoadSkills(dir, "lin")
 	if err != nil {
 		t.Fatalf("skills: %v", err)
 	}
 	var agents []string
 	for _, a := range skills.Agents {
-		agents = append(agents, a.Name+"="+a.Dir)
+		agents = append(agents, a.Dir)
 	}
 	return agents
 }
@@ -34,34 +39,43 @@ func exists(dir, file string) bool {
 }
 
 func TestEachAnswerOfNewWritesItsFiles(t *testing.T) {
-	f := setup(t)
+	t.Parallel()
 	tests := []struct {
 		name  string
 		args  []string
 		check func(t *testing.T, dir string)
 	}{
+		{"no values", nil, func(t *testing.T, dir string) {
+			t.Helper()
+			if exists(dir, ".env.schema") || strings.Contains(mustRead(t, filepath.Join(dir, "modules", "base.ts")), "env.") {
+				t.Errorf("new without --values wrote values:\n%s", mustRead(t, filepath.Join(dir, "modules", "base.ts")))
+			}
+			if ignore := mustRead(t, filepath.Join(dir, ".gitignore")); !strings.Contains(ignore, ".env.local\n.env.*.local\n") {
+				t.Errorf(".gitignore:\n%s", ignore)
+			}
+		}},
+		{"values", []string{"--values"}, func(t *testing.T, dir string) {
+			t.Helper()
+			if !strings.Contains(mustRead(t, filepath.Join(dir, ".env.schema")), "\nGIT_EMAIL=you@example.com\n") || !strings.Contains(mustRead(t, filepath.Join(dir, "modules", "base.ts")), "email: env.GIT_EMAIL") {
+				t.Errorf("new --values did not declare and read GIT_EMAIL")
+			}
+		}},
 		{"no hook", []string{"--pre-push=false"}, func(t *testing.T, dir string) {
 			t.Helper()
 			if rig := mustRead(t, filepath.Join(dir, "rig.yaml")); !strings.Contains(rig, "  pre-push: false\n") {
 				t.Errorf("rig.yaml:\n%s", rig)
 			}
 		}},
-		{"no shared secrets", []string{"--secrets", "none"}, func(t *testing.T, dir string) {
+		{"agents", []string{"--agents", "opencode,codex"}, func(t *testing.T, dir string) {
 			t.Helper()
-			if schema := mustRead(t, filepath.Join(dir, ".env.schema")); strings.Contains(schema, "@setValuesBulk") {
-				t.Errorf(".env.schema:\n%s", schema)
-			}
-		}},
-		{"agents", []string{"--agents", "codex,opencode,claude"}, func(t *testing.T, dir string) {
-			t.Helper()
-			want := []string{"claude=~/.claude/skills", "codex=~/.codex/skills", "opencode=~/.config/opencode/skills"}
-			if got := agentsOf(t, dir); !slices.Equal(got, want) {
+			want := []string{"~/.agents/skills", "~/.config/opencode/skills"}
+			if got := skillFoldersOfLin(t, dir); !slices.Equal(got, want) || !strings.Contains(mustRead(t, filepath.Join(dir, "modules", "agents.ts")), "for: { codex: {}, opencode: {} } }") {
 				t.Errorf("agents %v\n%s", got, mustRead(t, filepath.Join(dir, "rig.ts")))
 			}
 		}},
 		{"no agent", []string{"--agents="}, func(t *testing.T, dir string) {
 			t.Helper()
-			if got := agentsOf(t, dir); len(got) > 0 || !strings.Contains(mustRead(t, filepath.Join(dir, "rig.ts")), "    agents: {},\n") {
+			if got := skillFoldersOfLin(t, dir); len(got) > 0 || !strings.Contains(mustRead(t, filepath.Join(dir, "modules", "agents.ts")), "for: {} }") {
 				t.Errorf("agents %v", got)
 			}
 		}},
@@ -70,8 +84,8 @@ func TestEachAnswerOfNewWritesItsFiles(t *testing.T) {
 			workflow := mustRead(t, filepath.Join(dir, ".github", "workflows", "aqt-rig.yml"))
 			steps := []string{
 				"AQT_RIG_REPO: ${{ github.workspace }}", "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-				"uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9", "releases/download/v1.2.3", `curl -fsSL "$url/checksums.txt" | grep ' aqt-rig_1.2.3_linux_amd64.tar.gz$' | sha256sum -c -`,
-				"run: aqt-rig validate", "run: aqt-rig build\n", "run: mise exec -- tsc --noEmit",
+				"releases/download/v1.2.3", `curl -fsSL "$url/checksums.txt" | grep ' aqt-rig_1.2.3_linux_amd64.tar.gz$' | sha256sum -c -`,
+				"run: aqt-rig tools --install-tools auto\n", "run: aqt-rig validate\n",
 			}
 			at := 0
 			for _, step := range steps {
@@ -82,20 +96,54 @@ func TestEachAnswerOfNewWritesItsFiles(t *testing.T) {
 				at += next
 			}
 		}},
+		{"skill none", []string{"--skill", "none"}, func(t *testing.T, dir string) {
+			t.Helper()
+			if exists(dir, "common/agents/skills/aqt-rig/SKILL.md") {
+				t.Errorf("new --skill none wrote the skill into the repo")
+			}
+		}},
+		{"skill global", []string{"--skill", "global"}, func(t *testing.T, dir string) {
+			t.Helper()
+			if exists(dir, "common/agents/skills/aqt-rig/SKILL.md") {
+				t.Errorf("new --skill global wrote the skill into the repo")
+			}
+			for _, rel := range []string{".claude/skills/aqt-rig/SKILL.md", ".agents/skills/aqt-rig/SKILL.md"} {
+				if !exists(filepath.Dir(dir), rel) {
+					t.Errorf("new --skill global did not write ~/%s", rel)
+				}
+			}
+		}},
 	}
-	for i, test := range tests {
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			dir := filepath.Join(f.home, "config", string(rune('a'+i)))
+			t.Parallel()
+			f := setup(t)
+			dir := filepath.Join(f.home, "config")
 			f.expect(0, append([]string{"new", dir}, test.args...)...)
 			test.check(t, dir)
 		})
 	}
 }
 
+// new writes the agents module as the repo's own copy, recorded as this release's add records it.
+func TestNewWritesTheAgentsModuleAsACopyOfThisRelease(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	dir := filepath.Join(f.home, "config")
+	f.expect(0, "new", dir)
+	if agents := mustRead(t, filepath.Join(dir, "modules", "agents.ts")); !strings.Contains(agents, `from "../lib/agents/index.ts"`) {
+		t.Errorf("modules/agents.ts:\n%s", agents)
+	}
+	out := f.expect(0, "module", "outdated", "--repo", dir, "--json")
+	if !strings.Contains(out, `"name": "agents"`) || !strings.Contains(out, `"copied": "1.2.3"`) || !strings.Contains(out, `"state": "current"`) {
+		t.Errorf("outdated after new:\n%s", out)
+	}
+}
+
 // new builds the rig.ts it writes for the chosen agents, for every set of agents.
 func TestTheRigTSNewWritesBuildsForEveryChoiceOfAgents(t *testing.T) {
-	f := setup(t)
-	names := []string{"claude", "agents", "opencode", "codex"}
+	t.Parallel()
+	names := []string{"claude", "codex", "opencode"}
 	for set := range 1 << len(names) {
 		var agents []string
 		for i, name := range names {
@@ -103,8 +151,11 @@ func TestTheRigTSNewWritesBuildsForEveryChoiceOfAgents(t *testing.T) {
 				agents = append(agents, name)
 			}
 		}
-		dir := filepath.Join(f.home, "config", strings.Join(append(agents, "none"), "-"))
-		f.expect(0, "new", dir, "--agents="+strings.Join(agents, ","))
+		t.Run(strings.Join(append(agents, "none"), "-"), func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.expect(0, "new", filepath.Join(f.home, "config"), "--agents="+strings.Join(agents, ","))
+		})
 	}
 }
 
@@ -154,7 +205,7 @@ func TestNewKeepsTheCoreFSMonitorOfTheGitTemplateAndNeverAsksIt(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 	dir := filepath.Join(f.home, "config")
 
-	f.expect(0, "new", dir, "--secrets", "none")
+	f.expect(0, "new", dir)
 	out, err := exec.Command("git", "-C", dir, "config", "--local", "--get", "core.fsmonitor").Output()
 	if got := strings.TrimSpace(string(out)); err != nil || got != monitor {
 		t.Errorf("the new repo's core.fsmonitor is %q, %v; the template's is %q", got, err, monitor)
@@ -169,20 +220,22 @@ func TestNewListsItsOwnFilesWhateverRepoTheEnvironmentNames(t *testing.T) {
 	f := setup(t)
 	other := t.TempDir()
 	f.git(other, "init", "-q")
-	f.write(other, ".git/info/exclude", "base/\n")
+	f.write(other, ".git/info/exclude", ".rig/\n")
 	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
 	dir := filepath.Join(f.home, "config")
 
-	f.expect(0, "new", dir, "--secrets", "none")
-	if _, err := os.Stat(filepath.Join(dir, ".rig", "types", "base", "$rig.ts")); err != nil {
-		t.Errorf("new left out the types of base, which the other repo's info/exclude hides: %v", err)
+	f.expect(0, "new", dir)
+	if _, err := os.Stat(filepath.Join(dir, ".rig", "aqt-rig.ts")); err != nil {
+		t.Errorf("new left out the types, which the other repo's info/exclude hides: %v", err)
 	}
 }
 
 func TestNewRefusesFlagsThatDoNotGoTogether(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	for _, args := range [][]string{
 		{"--agents", "cursor"},
+		{"--skill", "elsewhere"},
 	} {
 		dir := filepath.Join(f.home, "config")
 		f.expect(2, append([]string{"new", dir}, args...)...)
@@ -195,10 +248,15 @@ func TestNewRefusesFlagsThatDoNotGoTogether(t *testing.T) {
 	if !strings.Contains(f.err.String(), "this build is none") {
 		t.Errorf("--workflow from a dev build:\n%s", f.err.String())
 	}
+	f.expect(0, "new", filepath.Join(f.home, "config"))
+	if rig := mustRead(t, filepath.Join(f.home, "config", "rig.yaml")); strings.Contains(rig, "rig:") {
+		t.Errorf("a dev build pinned itself:\n%s", rig)
+	}
 }
 
 // Without a terminal, and at one with --yes, new asks nothing and takes the defaults.
 func TestNewAsksNothingWithoutATerminalOrWithYes(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	for i, terminal := range []bool{false, true} {
 		f.terminal = terminal
@@ -212,15 +270,37 @@ func TestNewAsksNothingWithoutATerminalOrWithYes(t *testing.T) {
 			t.Errorf("new asked:\n%s%s", out, f.err.String())
 		}
 		rig := mustRead(t, filepath.Join(dir, "rig.yaml"))
-		if !strings.Contains(rig, "pre-push: true") || exists(dir, ".github") {
+		if !strings.Contains(rig, "pre-push: true") || !strings.Contains(rig, "\nrig: \"1.2.3\"\n") || exists(dir, ".github") {
 			t.Errorf("the defaults:\n%s", rig)
 		}
+		if !exists(dir, "common/agents/skills/aqt-rig/SKILL.md") || exists(f.home, ".claude/skills/aqt-rig/SKILL.md") {
+			t.Errorf("the default skill choice should be local")
+		}
+	}
+}
+
+func TestNewAsksSkillChoiceAtATerminal(t *testing.T) {
+	f := setup(t)
+	var asked bool
+	t.Cleanup(cli.AnswerNewSkillWith("global", &asked))
+	f.terminal = true
+	dir := filepath.Join(f.home, "config")
+	f.expect(0, "new", dir)
+	if !asked {
+		t.Fatal("new did not open its form at a terminal")
+	}
+	if exists(dir, "common/agents/skills/aqt-rig/SKILL.md") {
+		t.Errorf("global choice should not write local skill")
+	}
+	if !exists(f.home, ".claude/skills/aqt-rig/SKILL.md") || !exists(f.home, ".agents/skills/aqt-rig/SKILL.md") {
+		t.Errorf("global choice did not install user skills")
 	}
 }
 
 // The next steps name the repo and the other home in a form PowerShell, or sh off Windows, reads
 // back as written: no wildcard, variable or quote in a path changes it.
 func TestNewNamesTheRepoAndAnotherHomeInTheNextStepsAsWritten(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	other := t.TempDir()
 	dir := filepath.Join(f.home, "[x] $a 'b’c")
@@ -246,6 +326,7 @@ func TestNewNamesTheRepoAndAnotherHomeInTheNextStepsAsWritten(t *testing.T) {
 
 // A shell with AQT_RIG_HOME set would send the next steps to that home without --home.
 func TestNewRepeatsAnOwnHomeFlagWhileAQTRIGHOMEIsSet(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.env["AQT_RIG_HOME"] = t.TempDir()
 	dir := filepath.Join(f.home, "config")
@@ -257,6 +338,7 @@ func TestNewRepeatsAnOwnHomeFlagWhileAQTRIGHOMEIsSet(t *testing.T) {
 }
 
 func TestNewPrintsNoCommandToCopyForAPathWithALineBreak(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows allows no line break in a file name")
 	}

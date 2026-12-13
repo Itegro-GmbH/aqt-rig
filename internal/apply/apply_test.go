@@ -1,6 +1,7 @@
 package apply_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,12 +19,17 @@ import (
 
 	"github.com/Aquitano/aqt-rig/internal/apply"
 	"github.com/Aquitano/aqt-rig/internal/config"
+	"github.com/Aquitano/aqt-rig/internal/doc"
 	"github.com/Aquitano/aqt-rig/internal/links"
 	"github.com/Aquitano/aqt-rig/internal/rigtest"
 	"github.com/Aquitano/aqt-rig/internal/state"
 	"github.com/Aquitano/aqt-rig/internal/status"
 	"github.com/Aquitano/aqt-rig/internal/values"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(rigtest.Run(m, "")) //nolint:forbidigo // A test binary has no main to return the code to.
+}
 
 // machine is a home folder and a checkout, both temporary.
 type machine struct {
@@ -36,7 +42,10 @@ type machine struct {
 	config rigtest.Config
 }
 
-const settings = `{"model": "opus", "theme": "dark"}`
+const (
+	settings     = `{"model": "opus", "theme": "dark"}`
+	settingsBase = `[{"address": ["model"], "base": "opus", "profile": "main"}, {"address": ["theme"], "base": "dark", "profile": "main"}]`
+)
 
 func newMachine(t *testing.T) *machine {
 	t.Helper()
@@ -55,12 +64,10 @@ func newMachine(t *testing.T) *machine {
 		Skills: &rigtest.Skills{Agents: map[string]rigtest.Agent{"agents": {}, "claude": {}}},
 		Modules: []rigtest.Module{
 			{
-				Dir:       "common",
-				Clean:     []string{"~"},
-				Link:      rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
-				Generate:  rigtest.Paths{{"~/.gitconfig", "gitconfig.template"}, {"~/.config/app/settings.json", "settings.json.template"}},
-				Install:   []rigtest.Step{{Name: "early", Check: "false", Run: `echo install >> "$HOME/log"`}},
-				AfterLink: []rigtest.Step{{Name: "late", Check: "false", Run: `test -e "$HOME/.tool.conf" && test -e "$HOME/.agents/skills/alpha" && echo after >> "$HOME/log"`}},
+				Dir:   "common",
+				Clean: []string{"~"},
+				Link:  rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
+				Files: []rigtest.File{gitconfigOf("[user]\n  name = ", rigtest.Fact("user"), "\n"), settingsOf("opus")},
 			},
 			{Dir: "extra", Link: rigtest.Paths{{"~/.extra.conf", "extra.conf"}}},
 		},
@@ -68,10 +75,42 @@ func newMachine(t *testing.T) *machine {
 	rigtest.Write(t, m.repo, m.config)
 	m.write("extra/extra.conf", "extra\n")
 	m.write("common/tool.conf", "tool\n")
-	m.write("common/gitconfig.template", "[user]\n  name = {{ user }}\n")
-	m.write("common/settings.json.template", settings)
 	m.write("common/agents/skills/alpha/SKILL.md", "# alpha\n")
 	return m
+}
+
+// withSteps gives the module common a step before its link, early, and one after it, late, which
+// both write to ~/log.
+func (m *machine) withSteps() *machine {
+	m.t.Helper()
+	common := m.config.Modules[0]
+	common.Install = []rigtest.Step{{Name: "early", Check: "false", Run: `echo install >> "$HOME/log"`}}
+	common.AfterLink = []rigtest.Step{{Name: "late", Check: "false", Run: `test -e "$HOME/.tool.conf" && echo after >> "$HOME/log"`}}
+	m.setModule(common)
+	return m
+}
+
+func gitconfigOf(parts ...any) rigtest.File {
+	return rigtest.File{Target: "~/.gitconfig", Text: parts}
+}
+
+func settingsOf(model string) rigtest.File {
+	return rigtest.File{Target: "~/.config/app/settings.json", JSON: map[string]any{"model": model, "theme": "dark"}}
+}
+
+// setFile replaces the file of the same target in the module common and writes the config again.
+func (m *machine) setFile(file rigtest.File) {
+	m.t.Helper()
+	modules := slices.Clone(m.config.Modules)
+	files := slices.Clone(modules[0].Files)
+	for i := range files {
+		if files[i].Target == file.Target {
+			files[i] = file
+		}
+	}
+	modules[0].Files = files
+	m.config.Modules = modules
+	rigtest.Write(m.t, m.repo, m.config)
 }
 
 // setModule replaces the module of the same folder and writes the config again.
@@ -144,29 +183,19 @@ func (m *machine) commitAll() {
 	m.git("commit", "-q", "-m", "base")
 }
 
-// isolateGit keeps the owner's git config, and its signing, out of the tests.
-func isolateGit(t *testing.T) {
-	t.Helper()
-	config := filepath.Join(t.TempDir(), "gitconfig")
-	if err := os.WriteFile(config, []byte("[user]\n name = test\n email = test@example.test\n[core]\n autocrlf = false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GIT_CONFIG_GLOBAL", config)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-}
-
 func (m *machine) printed(text string) bool {
 	return slices.ContainsFunc(m.lines, func(line string) bool { return strings.Contains(line, text) })
 }
 
 func TestPhasesRunInOrder(t *testing.T) {
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	report := m.apply(apply.Options{})
 	if len(report.Failed) > 0 {
 		t.Fatalf("failed: %v\n%s", report.Failed, strings.Join(m.lines, "\n"))
 	}
 	if log := m.read("log"); log != "install\nafter\n" {
-		t.Errorf("log = %q; the after-link step must see the link and the skill link", log)
+		t.Errorf("log = %q; the step after the links must see the link", log)
 	}
 	if m.read(".gitconfig") != "[user]\n  name = tester\n" || m.read(".tool.conf") != "tool\n" {
 		t.Errorf("gitconfig %q, tool.conf %q", m.read(".gitconfig"), m.read(".tool.conf"))
@@ -176,25 +205,43 @@ func TestPhasesRunInOrder(t *testing.T) {
 	}
 }
 
-func TestGeneratedFilesReadValuesThatAfterLinkStepsProvide(t *testing.T) {
+func TestAStepRunsWhateverHappenedToTheCallsBeforeIt(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.withSchema()
 	m.write(values.Local, "")
-	m.write("common/gitconfig.template", "[user]\n  email = {{ GIT_EMAIL }}\n")
 	m.setModule(rigtest.Module{
 		Dir:       "common",
-		Generate:  rigtest.Paths{{"~/.gitconfig", "gitconfig.template"}},
-		AfterLink: []rigtest.Step{{Name: "values", Check: `test -s "$DOTFILES/.env.local"`, Run: `echo GIT_EMAIL=me@example.test > "$DOTFILES/.env.local"`}},
+		Link:      rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
+		LinkWhen:  &rigtest.Cond{Env: "GIT_EMAIL", Is: "me@example.test"},
+		AfterLink: []rigtest.Step{{Name: "after-link", Run: `echo ran >> "$HOME/log"`}},
 	})
-	report := m.apply(apply.Options{})
-	if len(report.Failed) > 0 || m.read(".gitconfig") != "[user]\n  email = me@example.test\n" {
-		t.Errorf("failed %v, gitconfig %q", report.Failed, m.read(".gitconfig"))
+	m.apply(apply.Options{})
+	if m.read("log") != "ran\n" || !m.printed("~/.tool.conf: waits for GIT_EMAIL") {
+		t.Errorf("log %q, printed %v", m.read("log"), m.lines)
+	}
+}
+
+func TestASkillGetsTheCommandAStepInstallsOnTheSameRun(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.config.Skills.Requires = map[string]string{"alpha": "fake-tool-f15"}
+	m.setModule(rigtest.Module{
+		Dir: "common",
+		Install: []rigtest.Step{{
+			Name: "fake-tool", Check: `test -e "$HOME/.local/bin/fake-tool-f15"`,
+			Run: `mkdir -p "$HOME/.local/bin" && printf '#!/bin/sh\n' > "$HOME/.local/bin/fake-tool-f15" && chmod +x "$HOME/.local/bin/fake-tool-f15" && cp "$HOME/.local/bin/fake-tool-f15" "$HOME/.local/bin/fake-tool-f15.exe"`,
+		}},
+	})
+	m.apply(apply.Options{})
+	if !fileExists(filepath.Join(m.home, ".agents", "skills", "alpha")) {
+		t.Errorf("alpha is not linked on the run whose step installed its command: %v", m.lines)
 	}
 }
 
 func TestADryRunWritesNothing(t *testing.T) {
-	isolateGit(t)
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	if err := os.Symlink(filepath.Join(m.repo, "gone"), filepath.Join(m.home, "dead")); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +256,7 @@ func TestADryRunWritesNothing(t *testing.T) {
 	if after := snapshot(t, m.home); !reflect.DeepEqual(before, after) {
 		t.Error("an unattended dry run changed files")
 	}
-	for _, want := range []string{"early: would run", "gitconfig: would be created", "~/dead: dead link would be removed", "agents: 0 linked, 1 to link"} {
+	for _, want := range []string{"early: would run", "~/.gitconfig: would be created", "~/dead: dead link would be removed", "~/.agents/skills: 0 linked, 1 to link"} {
 		if !m.printed(want) {
 			t.Errorf("the plan does not say %q:\n%s", want, strings.Join(m.lines, "\n"))
 		}
@@ -220,6 +267,7 @@ func TestADryRunWritesNothing(t *testing.T) {
 }
 
 func TestAFailedStepDoesNotStopTheOthersAndIsRecorded(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.setModule(rigtest.Module{Dir: "common", Install: []rigtest.Step{
 		{Name: "broken", Check: "false", Run: "exit 1"},
@@ -236,6 +284,7 @@ func TestAFailedStepDoesNotStopTheOthersAndIsRecorded(t *testing.T) {
 }
 
 func TestTheCutoverFromAnOldCheckoutAndFromOut(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	old := t.TempDir()
 	for file, text := range map[string]string{"tool.conf": "old\n", "out/gitconfig": "[user]\n  name = old\n", "skills/alpha/SKILL.md": "# old alpha\n"} {
@@ -265,18 +314,13 @@ func TestTheCutoverFromAnOldCheckoutAndFromOut(t *testing.T) {
 	}
 	settingsPath := filepath.Join(m.home, ".config", "app", "settings.json")
 	store := state.Open(m.home)
-	if err := store.SetBase("config-app-settings.json", settings, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Update(func(st *state.State) {
-		st.Links = []state.Link{{Path: settingsPath, Source: paths[".config/app/settings.json"]}}
-	}); err != nil {
+	if err := store.SaveRecords(settingsRecords(t, settingsBase)); err != nil {
 		t.Fatal(err)
 	}
 	before := snapshot(t, old)
 
 	report := m.apply(apply.Options{DryRun: true})
-	if len(report.Failed) > 0 || !m.printed("file gitconfig: a link to ") || !m.printed("would replace the link to ") {
+	if len(report.Failed) > 0 || !m.printed("file ~/.gitconfig: a link to ") || !m.printed("would replace the link to ") {
 		t.Errorf("dry run: failed %v, output:\n%s", report.Failed, strings.Join(m.lines, "\n"))
 	}
 
@@ -293,13 +337,13 @@ func TestTheCutoverFromAnOldCheckoutAndFromOut(t *testing.T) {
 	if m.read(".gitconfig") != "[user]\n  name = old\n" || m.read(".tool.conf") != "tool\n" || m.read(".claude/skills/alpha/SKILL.md") != "# alpha\n" {
 		t.Errorf("gitconfig %q, tool.conf %q", m.read(".gitconfig"), m.read(".tool.conf"))
 	}
-	if _, isLink := links.Target(filepath.Join(m.home, ".gitconfig")); isLink || !m.printed("gitconfig: changed outside aqt-rig, kept; a template update waits") {
+	if _, isLink := links.Target(filepath.Join(m.home, ".gitconfig")); isLink || !m.printed("gitconfig: holds content aqt-rig did not write, kept; apply in a terminal asks to replace it") {
 		t.Errorf("the link into the old checkout did not become a real file with its content:\n%s", strings.Join(m.lines, "\n"))
 	}
 	if _, isLink := links.Target(settingsPath); isLink || m.read(".config/app/settings.json") != `{"model": "opus", "theme": "light"}` {
 		t.Errorf("the link into out/ did not become the app's file: %q", m.read(".config/app/settings.json"))
 	}
-	if !m.printed("config-app-settings.json: changed by an app, kept; replaced the link to ") {
+	if !m.printed("~/.config/app/settings.json: changed by an app, kept: theme; replaced the link to ") {
 		t.Errorf("output:\n%s", strings.Join(m.lines, "\n"))
 	}
 	if st, _ := store.Load(); st.LinkPaths()[settingsPath] || !st.LinkPaths()[filepath.Join(m.home, ".tool.conf")] {
@@ -311,6 +355,7 @@ func TestTheCutoverFromAnOldCheckoutAndFromOut(t *testing.T) {
 }
 
 func TestChangingTheProfileRemovesOnlyItsOwnLinks(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	if _, err := apply.Run(context.Background(), m.env("other"), apply.Options{}); err != nil {
 		t.Fatal(err)
@@ -327,31 +372,64 @@ func TestChangingTheProfileRemovesOnlyItsOwnLinks(t *testing.T) {
 	}
 }
 
+func TestAHomeCopiedElsewhereForgetsTheRecordsOfTheOldHome(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	if _, err := apply.Run(context.Background(), m.env("other"), apply.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	old := m.home
+	stateFile := filepath.Join(".local", "state", "aqt-rig", "state.json")
+	data, err := os.ReadFile(filepath.Join(old, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.home = t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(m.home, stateFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.home, stateFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := m.apply(apply.Options{})
+	if got, err := os.ReadFile(filepath.Join(old, ".extra.conf")); err != nil || string(got) != "extra\n" {
+		t.Errorf("the old home's link changed: %q, %v", got, err)
+	}
+	if !m.printed(filepath.Join(old, ".extra.conf") + ": recorded outside this home folder, so aqt-rig forgets it") {
+		t.Errorf("apply did not say it forgot the old home's record: %q", m.lines)
+	}
+	if len(report.Failed) > 0 {
+		t.Errorf("the old home's records failed the run: %v", report.Failed)
+	}
+}
+
 func TestAProblemInAModuleNamesItsFileRelativeToTheRepo(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.setModule(rigtest.Module{Dir: "extra", Link: rigtest.Paths{{"~", "extra.conf"}}})
 	_, err := apply.Run(context.Background(), m.env("other"), apply.Options{})
-	if err == nil || !strings.HasPrefix(err.Error(), "extra/rig.ts:") || !strings.Contains(err.Error(), "link: ~: is the home folder") {
+	if err == nil || !strings.HasPrefix(err.Error(), "extra/rig.ts:") || !strings.Contains(err.Error(), "link ~: is the home folder") {
 		t.Errorf("apply = %v, want the problem on extra/rig.ts", err)
 	}
 }
 
 func TestAMissingLinkSourceIsNamedAsWrittenWithTheNameValidateSuggests(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.write("extra/nested/ab", "ab\n")
 	m.setModule(rigtest.Module{Dir: "extra", Link: rigtest.Paths{{"~/.extra.conf", "nested/xb"}}})
 	if _, err := apply.Run(context.Background(), m.env("other"), apply.Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if want := "link ~/.extra.conf: nested/xb does not exist; did you mean nested/ab?"; !slices.Contains(m.lines, want) {
+	if want := "link ~/.extra.conf: extra/nested/xb does not exist; did you mean extra/nested/ab?"; !slices.Contains(m.lines, want) {
 		t.Errorf("printed:\n%s\nwant %s", strings.Join(m.lines, "\n"), want)
 	}
 }
 
 func TestARealFileIsNeverReplacedUnattended(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
-	m.write("common/gitconfig.template", "[user]\n  email = {{ git_email }}\n")
+	m.setFile(gitconfigOf("[user]\n  email = ", rigtest.Env("git_email"), "\n"))
 	m.commitAll()
 	if err := os.WriteFile(filepath.Join(m.home, ".tool.conf"), []byte("mine\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -362,7 +440,7 @@ func TestARealFileIsNeverReplacedUnattended(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(report.Waiting, "gitconfig") {
+	if !slices.Contains(report.Waiting, "~/.gitconfig") {
 		t.Errorf("a file waiting for a value does not wait: %v", report.Waiting)
 	}
 	if m.read(".tool.conf") != "mine\n" || slices.Contains(report.Failed, "~/.tool.conf") {
@@ -374,7 +452,7 @@ func TestARealFileIsNeverReplacedUnattended(t *testing.T) {
 }
 
 func TestAYesMovesRealFilesAndFoldersAsideAndDeletesNothing(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.write("common/agents/skills/alpha/SKILL.md", "# alpha\n")
 	m.commitAll()
@@ -411,7 +489,7 @@ func TestAYesMovesRealFilesAndFoldersAsideAndDeletesNothing(t *testing.T) {
 			t.Errorf("~/%s reads %q, want %q", path, got, want)
 		}
 	}
-	if !m.printed("~/.tool.conf: a real file was in the way, replaced with a link; it moved to ~/.tool.conf.pre-aqt-rig-2") || !m.printed("claude: 1 in the way moved to ~/.claude/skills.pre-aqt-rig") {
+	if !m.printed("~/.tool.conf: a real file was in the way, replaced with a link; it moved to ~/.tool.conf.pre-aqt-rig-2") || !m.printed("~/.claude/skills: 1 in the way moved to ~/.claude/skills.pre-aqt-rig") {
 		t.Errorf("output:\n%s", strings.Join(m.lines, "\n"))
 	}
 }
@@ -429,7 +507,7 @@ func (c *confirmer) Confirm(_ context.Context, question string) (bool, error) {
 }
 
 func TestLinksIntoAnotherFolderAreInTheWayAndReplacedAfterOneQuestion(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	skillNames := []string{"alpha", "beta", "gamma", "delta"}
 	for _, name := range skillNames[1:] {
@@ -470,7 +548,7 @@ func TestLinksIntoAnotherFolderAreInTheWayAndReplacedAfterOneQuestion(t *testing
 	before := snapshot(t, old)
 
 	report := m.apply(apply.Options{DryRun: true})
-	if len(report.Failed) > 0 || !m.printed("~/.tool.conf: a link to ") || !m.printed("claude: in the way, kept: alpha (a link to ") || !m.printed("agents: in the way, kept: delta (a real folder), alpha (a link to ") {
+	if len(report.Failed) > 0 || !m.printed("~/.tool.conf: a link to ") || !m.printed("~/.claude/skills: in the way, kept: alpha (a link to ") || !m.printed("~/.agents/skills: in the way, kept: delta (a real folder), alpha (a link to ") {
 		t.Errorf("failed %v, output:\n%s", report.Failed, strings.Join(m.lines, "\n"))
 	}
 	report = m.apply(apply.Options{Unattended: true})
@@ -498,12 +576,26 @@ func TestLinksIntoAnotherFolderAreInTheWayAndReplacedAfterOneQuestion(t *testing
 	}
 }
 
+func TestTheLinkCountIncludesTheLinksTheRunMade(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.apply(apply.Options{DryRun: true})
+	if !m.printed("links 0 in place") {
+		t.Errorf("a dry run counts a link it would make:\n%s", strings.Join(m.lines, "\n"))
+	}
+	m.lines = nil
+	m.apply(apply.Options{})
+	if !m.printed("link ~/.tool.conf: created") || !m.printed("links 1 in place") {
+		t.Errorf("the first apply:\n%s", strings.Join(m.lines, "\n"))
+	}
+}
+
 func TestAHeldBackRunKeepsTheFileLinksAndTheirRecords(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.commitAll()
 	m.apply(apply.Options{})
-	m.write("common/settings.json.template", `{"model": "draft", "theme": "dark"}`)
+	m.setFile(settingsOf("draft"))
 	report := m.apply(apply.Options{Unattended: true})
 	if len(report.HeldBack) == 0 {
 		t.Fatal("the run did not hold back")
@@ -514,21 +606,20 @@ func TestAHeldBackRunKeepsTheFileLinksAndTheirRecords(t *testing.T) {
 	}
 }
 
-// Scenario 24 of sim/sim.py.
 func TestDraftTemplate(t *testing.T) {
-	isolateGit(t)
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	m.commitAll()
 	m.apply(apply.Options{})
-	m.write("common/settings.json.template", `{"model": "draft", "theme": "dark"}`)
+	m.setFile(settingsOf("draft"))
 	if err := os.RemoveAll(filepath.Join(m.home, ".agents", "skills", "alpha")); err != nil {
 		t.Fatal(err)
 	}
 	report := m.apply(apply.Options{Unattended: true})
 	if !strings.Contains(m.read(".config/app/settings.json"), `"opus"`) {
-		t.Errorf("an unattended run rendered a template with uncommitted changes: %s", m.read(".config/app/settings.json"))
+		t.Errorf("an unattended run wrote a file with uncommitted changes: %s", m.read(".config/app/settings.json"))
 	}
-	if !reflect.DeepEqual(report.HeldBack, []string{"common/settings.json.template"}) {
+	if !reflect.DeepEqual(report.HeldBack, []string{"common/rig.ts"}) {
 		t.Errorf("held back = %v", report.HeldBack)
 	}
 	if strings.Count(m.read("log"), "install") != 1 {
@@ -547,13 +638,12 @@ func TestDraftTemplate(t *testing.T) {
 	}
 }
 
-// Scenario 28 of sim/sim.py.
 func TestDraftConfig(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.commitAll()
 	m.apply(apply.Options{})
-	m.write("common/settings.json.template", `{"model": "updated", "theme": "dark"}`)
+	m.setFile(settingsOf("updated"))
 	m.git("commit", "-q", "-am", "feat: model")
 	m.write("common/rig.ts", "export const common = module(import.meta, { install: [half written")
 	report := m.apply(apply.Options{Unattended: true})
@@ -568,7 +658,7 @@ func TestDraftConfig(t *testing.T) {
 }
 
 func TestApplyRecordsTheCommitItRead(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.commitAll()
 	head := func() string {
@@ -597,6 +687,7 @@ func TestApplyRecordsTheCommitItRead(t *testing.T) {
 }
 
 func TestAnApplyThatStopsReplacesTheLastResult(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.apply(apply.Options{})
 	m.config.Profiles = map[string]rigtest.Profile{"main": {OS: "bsd", Use: []string{"common"}}}
@@ -610,13 +701,14 @@ func TestAnApplyThatStopsReplacesTheLastResult(t *testing.T) {
 	}
 }
 
-func TestAnInterruptedApplyStopsAtTheNextPhaseAndKeepsTheLinksItMade(t *testing.T) {
-	m := newMachine(t)
+func TestAnInterruptedApplyStopsBeforeTheNextCallAndKeepsTheLinksItMade(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := m.env("main")
 	env.Print = func(_ apply.Level, label, _ string) {
-		if label == "links" {
+		if label == "link" {
 			cancel()
 		}
 	}
@@ -627,11 +719,11 @@ func TestAnInterruptedApplyStopsAtTheNextPhaseAndKeepsTheLinksItMade(t *testing.
 	if st.Apply == nil || st.Apply.Error == "" || len(st.Links) == 0 {
 		t.Errorf("the state after an interrupted apply: %+v", st)
 	}
-	if !fileExists(filepath.Join(m.home, ".agents", "skills", "alpha")) {
-		t.Error("an interrupt during linking stopped the skill links")
+	if fileExists(filepath.Join(m.home, ".gitconfig")) || fileExists(filepath.Join(m.home, ".agents", "skills", "alpha")) {
+		t.Error("an interrupted apply went on to the calls after the link, or to the skill links")
 	}
-	if strings.Contains(m.read("log"), "after") {
-		t.Error("an interrupted apply went on to the after-link steps")
+	if log := m.read("log"); log != "install\n" {
+		t.Errorf("log = %q; the step before the link runs, the one after it does not", log)
 	}
 	m.apply(apply.Options{})
 	if st, _ := state.Open(m.home).Load(); st.Apply.Error != "" || !strings.Contains(m.read("log"), "after") {
@@ -640,10 +732,10 @@ func TestAnInterruptedApplyStopsAtTheNextPhaseAndKeepsTheLinksItMade(t *testing.
 }
 
 func TestAnUnattendedRunInterruptedBeforeItHoldsBackLinksNoSkill(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.commitAll()
-	m.write("common/settings.json.template", `{"model": "draft", "theme": "dark"}`)
+	m.setFile(settingsOf("draft"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := m.env("main")
@@ -662,6 +754,7 @@ func TestAnUnattendedRunInterruptedBeforeItHoldsBackLinksNoSkill(t *testing.T) {
 }
 
 func TestAnApplyThatStopsBeforeLinkingKeepsTheLinkRecordsOfAnotherApply(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -684,13 +777,14 @@ func TestAnApplyThatStopsBeforeLinkingKeepsTheLinkRecordsOfAnotherApply(t *testi
 }
 
 func TestMissingValuesWithoutATerminalMakeOnlyThatFileWaitAndFailNothing(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
-	m.write("common/gitconfig.template", "[user]\n  email = {{ git_email }}\n")
+	m.setFile(gitconfigOf("[user]\n  email = ", rigtest.Env("git_email"), "\n"))
 	report := m.apply(apply.Options{})
-	if len(report.Failed) > 0 || fileExists(filepath.Join(m.home, ".gitconfig")) || !m.printed("file gitconfig: waits for git_email") {
+	if len(report.Failed) > 0 || fileExists(filepath.Join(m.home, ".gitconfig")) || !m.printed("file ~/.gitconfig: waits for git_email") {
 		t.Errorf("failed %v, output:\n%s", report.Failed, strings.Join(m.lines, "\n"))
 	}
-	if st, _ := state.Open(m.home).Load(); st.Apply == nil || !slices.Equal(st.Apply.Waiting, []string{"gitconfig"}) || len(st.Apply.Failed) > 0 {
+	if st, _ := state.Open(m.home).Load(); st.Apply == nil || !slices.Equal(st.Apply.Waiting, []string{"~/.gitconfig"}) || len(st.Apply.Failed) > 0 {
 		t.Errorf("saved %+v", st.Apply)
 	}
 	if !strings.Contains(m.read(".config/app/settings.json"), "opus") {
@@ -731,6 +825,7 @@ func (p *prompter) ReadSecret(ctx context.Context, prompt string) (string, error
 func (p *prompter) Confirm(context.Context, string) (bool, error) { return false, nil }
 
 func TestOverwriteNeedsAGeneratedFile(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	_, err := apply.Run(context.Background(), m.env("main"), apply.Options{Overwrite: []string{"nope"}})
 	if !errors.Is(err, apply.ErrUnknownFile) {
@@ -740,7 +835,7 @@ func TestOverwriteNeedsAGeneratedFile(t *testing.T) {
 		t.Error("a run with a bad --overwrite changed something")
 	}
 	m.apply(apply.Options{})
-	m.write("common/gitconfig.template", "new\n")
+	m.setFile(gitconfigOf("new\n"))
 	if err := os.WriteFile(filepath.Join(m.home, ".gitconfig"), []byte("app\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +846,7 @@ func TestOverwriteNeedsAGeneratedFile(t *testing.T) {
 }
 
 func TestRemindsOfOwnSkillsNotCommitted(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.write("common/agents/upstream-skills.json", `{"sources": [{"skills": {"copied": "skills/copied"}}]}`)
 	m.write("common/agents/skills/copied/SKILL.md", "# copied\n")
@@ -798,6 +893,7 @@ func snapshot(t *testing.T, roots ...string) map[string]string {
 }
 
 func TestALinkIntoAnotherCheckoutKeepsTheAppsKeys(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name, base, foreign, want, dryRun string
 	}{
@@ -805,18 +901,19 @@ func TestALinkIntoAnotherCheckoutKeepsTheAppsKeys(t *testing.T) {
 			name:    "no base, as at a cutover",
 			foreign: `{"model": "opus", "theme": "light", "appKey": 1}`,
 			want:    `{"model": "opus", "theme": "light", "appKey": 1}`,
-			dryRun:  "a yes makes it a real file with the content it points to, unchanged: changed outside aqt-rig",
+			dryRun:  "a yes makes it a real file with the content it points to, unchanged: keeps the file's own theme",
 		},
 		{
 			name:    "a base from an earlier rendering",
-			base:    `{"model": "opus", "theme": "light"}`,
+			base:    `[{"address": ["model"], "base": "opus", "profile": "main"}, {"address": ["theme"], "base": "light", "profile": "main"}]`,
 			foreign: `{"model": "opus", "theme": "light", "appKey": 1}`,
 			want:    `{"model": "opus", "theme": "dark", "appKey": 1}`,
-			dryRun:  "a yes makes it a real file and changes its content: would merge the template's changes",
+			dryRun:  "a yes makes it a real file and changes its content: would be updated",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			m := newMachine(t)
 			foreign := filepath.Join(t.TempDir(), "out", "config-app-settings.json")
 			if err := os.MkdirAll(filepath.Dir(foreign), 0o755); err != nil {
@@ -833,13 +930,13 @@ func TestALinkIntoAnotherCheckoutKeepsTheAppsKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.base != "" {
-				if err := state.Open(m.home).SetBase("config-app-settings.json", test.base, false); err != nil {
+				if err := state.Open(m.home).SaveRecords(settingsRecords(t, test.base)); err != nil {
 					t.Fatal(err)
 				}
 			}
 
 			m.apply(apply.Options{DryRun: true})
-			if !m.printed("config-app-settings.json: a link to ") || !m.printed(test.dryRun) {
+			if !m.printed("~/.config/app/settings.json: a link to ") || !m.printed(test.dryRun) {
 				t.Errorf("dry run:\n%s", strings.Join(m.lines, "\n"))
 			}
 			env := m.env("main")
@@ -865,9 +962,9 @@ func TestALinkIntoAnotherCheckoutKeepsTheAppsKeys(t *testing.T) {
 }
 
 func TestAFileInTheWayThatWaitsForValuesIsInTheWayEverywhere(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
-	m.write("common/gitconfig.template", "[user]\n  email = {{ git_email }}\n")
+	m.setFile(gitconfigOf("[user]\n  email = ", rigtest.Env("git_email"), "\n"))
 	m.commitAll()
 	foreign := filepath.Join(t.TempDir(), "gitconfig")
 	if err := os.WriteFile(foreign, []byte("[user]\n  name = old\n"), 0o644); err != nil {
@@ -898,7 +995,7 @@ func TestAFileInTheWayThatWaitsForValuesIsInTheWayEverywhere(t *testing.T) {
 		if len(report.Waiting) > 0 || st.Apply == nil || len(st.Apply.Waiting) > 0 || len(report.Failed) > 0 {
 			t.Errorf("%s: waiting %v, saved %+v", run.name, report.Waiting, st.Apply)
 		}
-		if !m.printed("gitconfig: a link to ") || !m.printed("is in the way, kept") || !m.printed("waits for git_email") {
+		if !m.printed("~/.gitconfig: a link to ") || !m.printed("is in the way, kept") || !m.printed("waits for git_email") {
 			t.Errorf("%s:\n%s", run.name, strings.Join(m.lines, "\n"))
 		}
 		if _, isLink := links.Target(target); !isLink || m.read(".gitconfig") != "[user]\n  name = old\n" {
@@ -909,13 +1006,15 @@ func TestAFileInTheWayThatWaitsForValuesIsInTheWayEverywhere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(s.Files.Differ, func(d status.FileDifference) bool { return d.Name == "gitconfig" && d.Difference == status.Obstructed }) {
+	if !slices.ContainsFunc(s.Files.Differ, func(d status.FileDifference) bool {
+		return d.Name == "~/.gitconfig" && d.Difference == status.Obstructed
+	}) {
 		t.Errorf("status files %+v", s.Files)
 	}
 }
 
 func TestAnUnattendedRunHoldsBackOnAnUncommittedEditOfTheTypeScript(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	m.commitAll()
 
@@ -926,7 +1025,170 @@ func TestAnUnattendedRunHoldsBackOnAnUncommittedEditOfTheTypeScript(t *testing.T
 	}
 }
 
+// apply names a file of this machine's own values that git does not ignore, also for a profile
+// whose calls read no value, so it never loads Varlock.
+func TestApplyNamesAValuesFileThatGitDoesNotIgnore(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.commitAll()
+	m.write(".env.main.local", "EDITOR=nano\n")
+	m.apply(apply.Options{DryRun: true})
+	if !m.printed(".env.main.local holds this machine's values and git does not ignore it") {
+		t.Errorf("no warning:\n%s", strings.Join(m.lines, "\n"))
+	}
+}
+
+// The committed values of the profile it applies are an input; another profile's are not, and
+// neither is this machine's own .env.main.local.
+func TestAnUnattendedRunHoldsBackOnAnUncommittedEditOfTheProfilesValues(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.write(".env.main", "EDITOR=vi\n")
+	m.commitAll()
+
+	m.write(".env.other", "EDITOR=nano\n")
+	m.write(".env.main.local", "EDITOR=nano\n")
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) > 0 {
+		t.Errorf("held back %v for files the profile does not commit", report.HeldBack)
+	}
+	m.write(".env.main", "EDITOR=code\n")
+	report := m.apply(apply.Options{Unattended: true})
+	if !reflect.DeepEqual(report.HeldBack, []string{".env.main"}) {
+		t.Errorf("held back %v", report.HeldBack)
+	}
+}
+
+func TestAnUnattendedRunHoldsBackOnAnInputThatIsALink(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.write("schema", "# @defaultRequired=false\n")
+	if err := os.Symlink("schema", filepath.Join(m.repo, ".env.schema")); err != nil {
+		t.Skip(err)
+	}
+	m.commitAll()
+	report := m.apply(apply.Options{Unattended: true})
+	if !reflect.DeepEqual(report.HeldBack, []string{".env.schema"}) || !m.printed(".env.schema is not a regular file") || m.read(".tool.conf") != "" {
+		t.Errorf("held back %v, link %q\n%s", report.HeldBack, m.read(".tool.conf"), strings.Join(m.lines, "\n"))
+	}
+}
+
+func TestAnUnattendedRunAppliesAnImportOnlyWhenItEqualsHead(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, file, held string
+		prepare          func(m *machine, file string)
+	}{
+		{"untracked", "common/local.ts", "common/local.ts is not in HEAD", func(m *machine, file string) {
+			m.commitAll()
+			m.write(file, "export {};\n")
+		}},
+		{"ignored", "common/local.ts", "common/local.ts is not in HEAD and ignored by .gitignore:2 (local.ts); skills only until each file matches HEAD", func(m *machine, file string) {
+			m.write(".gitignore", ".rig/\nlocal.ts\n")
+			m.write(file, "export {};\n")
+			m.commitAll()
+		}},
+		{"changed", "common/local.ts", "common/local.ts differs from HEAD; skills only until each file matches HEAD", func(m *machine, file string) {
+			m.write(file, "export {};\n")
+			m.commitAll()
+			m.write(file, "export const x = 1;\n")
+		}},
+		{"marked assume-unchanged", "common/local.ts", "common/local.ts differs from HEAD", func(m *machine, file string) {
+			m.write(file, "export {};\n")
+			m.commitAll()
+			m.git("update-index", "--assume-unchanged", file)
+			m.write(file, "export const x = 1;\n")
+		}},
+		{"in a nested repo", "common/nested/local.ts", "common/nested/local.ts is not in HEAD", func(m *machine, file string) {
+			m.commitAll()
+			m.write(file, "export {};\n")
+			nested := filepath.Join(m.repo, "common", "nested")
+			for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "nested"}} {
+				if out, err := exec.Command("git", append([]string{"-C", nested}, args...)...).CombinedOutput(); err != nil {
+					t.Fatalf("git %v: %v %s", args, err, out)
+				}
+			}
+		}},
+		{"tracked, unchanged and ignored", "common/local.ts", "", func(m *machine, file string) {
+			m.write(file, "export {};\n")
+			m.commitAll()
+			m.write(".gitignore", ".rig/\nout/\nlocal.ts\n")
+			m.git("commit", "-q", "-am", "ignore local.ts")
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			m := newMachine(t)
+			_, built, err := rigtest.Files(m.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			built.Files = append(built.Files, c.file)
+			t.Cleanup(config.UsePlan(m.repo, built))
+			c.prepare(m, c.file)
+			report := m.apply(apply.Options{Unattended: true})
+			if c.held == "" {
+				if len(report.HeldBack) > 0 || m.read(".tool.conf") != "tool\n" {
+					t.Errorf("held back %v, link %q\n%s", report.HeldBack, m.read(".tool.conf"), strings.Join(m.lines, "\n"))
+				}
+				return
+			}
+			if !reflect.DeepEqual(report.HeldBack, []string{c.file}) || !m.printed(c.held) || m.read(".tool.conf") != "" {
+				t.Errorf("held back %v, link %q\n%s", report.HeldBack, m.read(".tool.conf"), strings.Join(m.lines, "\n"))
+			}
+		})
+	}
+}
+
+func TestAnUnattendedRunComparesAFolderInputWithHeadFileByFile(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, held, file string
+		change           func(m *machine)
+	}{
+		{"clean", "", "", func(*machine) {}},
+		{"untracked", "common/conf/new is not in HEAD", "common/conf/new", func(m *machine) { m.write("common/conf/new", "new\n") }},
+		{"changed", "common/conf/a differs from HEAD", "common/conf/a", func(m *machine) { m.write("common/conf/a", "changed\n") }},
+		{"an ignored build output", "common/conf/out is not in HEAD and ignored by common/conf/.gitignore:1 (/out); skills only until each file matches HEAD", "common/conf/out", func(m *machine) {
+			m.write("common/conf/out", "built\n")
+		}},
+		{"deleted", "common/conf/deep/b differs from HEAD", "common/conf/deep/b", func(m *machine) {
+			if err := os.Remove(filepath.Join(m.repo, "common/conf/deep/b")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			m := newMachine(t).withSteps()
+			_, built, err := rigtest.Files(m.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			built.Plan = bytes.Replace(built.Plan, []byte(`"check":{"shell":"false"}`), []byte(`"check":{"unchanged":"common/conf"}`), 1)
+			t.Cleanup(config.UsePlan(m.repo, built))
+			m.write("common/conf/a", "a\n")
+			m.write("common/conf/deep/b", "b\n")
+			m.write("common/conf/.gitignore", "/out\n")
+			m.commitAll()
+			c.change(m)
+			report := m.apply(apply.Options{Unattended: true})
+			if c.held == "" {
+				if len(report.HeldBack) > 0 || m.read(".tool.conf") != "tool\n" {
+					t.Errorf("held back %v, link %q\n%s", report.HeldBack, m.read(".tool.conf"), strings.Join(m.lines, "\n"))
+				}
+				return
+			}
+			if !reflect.DeepEqual(report.HeldBack, []string{c.file}) || !m.printed(c.held) || m.read(".tool.conf") != "" {
+				t.Errorf("held back %v, link %q\n%s", report.HeldBack, m.read(".tool.conf"), strings.Join(m.lines, "\n"))
+			}
+		})
+	}
+}
+
 func TestAnAgentTheConfigNoLongerNamesLosesItsSkillLinksAndNothingElse(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.apply(apply.Options{})
 	if _, err := os.Lstat(filepath.Join(m.home, ".agents", "skills", "alpha")); err != nil {
@@ -950,6 +1212,7 @@ func TestAnAgentTheConfigNoLongerNamesLosesItsSkillLinksAndNothingElse(t *testin
 }
 
 func TestNothingIsRetiredWhenTheSkillsAreRefused(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.apply(apply.Options{})
 	m.write("rig.yaml", "skills: {source: elsewhere}\n")
@@ -961,39 +1224,48 @@ func TestNothingIsRetiredWhenTheSkillsAreRefused(t *testing.T) {
 	}
 }
 
-func TestOverwriteOfOneFileLeavesAnotherWhoseTargetGivesTheSameName(t *testing.T) {
+// A target typed without quotes reaches aqt-rig with ~ expanded by the shell.
+func TestOverwriteTakesTheTargetAsTheShellExpandsIt(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
-	m.setModule(rigtest.Module{Dir: "common", Generate: rigtest.Paths{{"~/.config/app/settings.json", "a.json.template"}, {"~/config-app-settings.json", "b.json.template"}}})
-	m.write("common/a.json.template", `{"file": "a"}`)
-	m.write("common/b.json.template", `{"file": "b"}`)
+	file := func(a string) rigtest.File {
+		return rigtest.File{Target: "~/.config/app/settings.json", JSON: map[string]any{"file": a}}
+	}
+	m.setModule(rigtest.Module{Dir: "common", Files: []rigtest.File{file("a")}})
 	m.apply(apply.Options{})
-	edited := `{"file": "b", "mine": "kept by the app"}`
-	if err := os.WriteFile(filepath.Join(m.home, "config-app-settings.json"), []byte(edited), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m.write("common/a.json.template", `{"file": "a2"}`)
-	m.apply(apply.Options{Overwrite: []string{"~/.config/app/settings.json"}})
-	if got := m.read("config-app-settings.json"); got != edited {
-		t.Errorf("~/config-app-settings.json = %s; --overwrite named only ~/.config/app/settings.json", got)
-	}
-	if got := m.read(".config/app/settings.json"); got != `{"file": "a2"}` {
-		t.Errorf("~/.config/app/settings.json = %s, want the template", got)
+	m.writeHome(".config/app/settings.json", `{"file": "by an app"}`)
+	m.setModule(rigtest.Module{Dir: "common", Files: []rigtest.File{file("a2")}})
+	m.apply(apply.Options{Overwrite: []string{filepath.Join(m.home, ".config", "app", "settings.json")}})
+	if got := m.read(".config/app/settings.json"); got != "{\n  \"file\": \"a2\"\n}\n" {
+		t.Errorf("~/.config/app/settings.json = %s, want what the profile wants\n%s", got, strings.Join(m.lines, "\n"))
 	}
 }
 
-func TestAGeneratedFileKeepsItsModeWhenTheTemplateChanges(t *testing.T) {
+func TestOverwriteRefusesAPathWithDotDot(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.apply(apply.Options{})
+	m.setFile(gitconfigOf("new\n"))
+	m.writeHome(".gitconfig", "app\n")
+	_, err := apply.Run(context.Background(), m.env("main"), apply.Options{Overwrite: []string{m.home + "/jump/../.gitconfig"}})
+	if !errors.Is(err, apply.ErrUnknownFile) || !strings.Contains(err.Error(), "name the file by its target") || m.read(".gitconfig") != "app\n" {
+		t.Errorf("--overwrite with .. took the file: %v, %q", err, m.read(".gitconfig"))
+	}
+}
+
+func TestAGeneratedFileKeepsItsModeWhenItsPartsChange(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no executable bit")
 	}
 	m := newMachine(t)
-	m.setModule(rigtest.Module{Dir: "common", Generate: rigtest.Paths{{"~/bin/tool.sh", "tool.sh.template"}}})
-	m.write("common/tool.sh.template", "#!/bin/sh\necho one\n")
+	m.setModule(rigtest.Module{Dir: "common", Files: []rigtest.File{{Target: "~/bin/tool.sh", Text: []any{"#!/bin/sh\necho one\n"}}}})
 	m.apply(apply.Options{})
 	path := filepath.Join(m.home, "bin", "tool.sh")
 	if err := os.Chmod(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m.write("common/tool.sh.template", "#!/bin/sh\necho two\n")
+	m.setModule(rigtest.Module{Dir: "common", Files: []rigtest.File{{Target: "~/bin/tool.sh", Text: []any{"#!/bin/sh\necho two\n"}}}})
 	m.apply(apply.Options{})
 	info, err := os.Stat(path)
 	if err != nil {
@@ -1013,7 +1285,7 @@ func (m *machine) applied() status.Apply {
 // appliedIn is the last apply as status --json shows it for repo.
 func (m *machine) appliedIn(repo string) status.Apply {
 	m.t.Helper()
-	s, err := status.Collect(context.Background(), status.Env{Home: m.home, Repo: repo, OS: m.os, Profile: "main", Getenv: m.env("main").Getenv, Now: time.Now, Brief: true})
+	s, err := status.Collect(context.Background(), status.Env{Home: m.home, Repo: repo, OS: m.os, Profile: "main", Getenv: m.env("main").Getenv, Now: time.Now})
 	if err != nil {
 		m.t.Fatal(err)
 	}
@@ -1034,7 +1306,7 @@ func (m *machine) describe(c state.Changes) []string {
 	}
 	var lines []string
 	for _, s := range c.Steps {
-		lines = append(lines, fmt.Sprintf("step %s %s %s", s.Name, s.Phase, s.Outcome))
+		lines = append(lines, fmt.Sprintf("step %s %s", s.Name, s.Outcome))
 	}
 	for _, l := range c.Links {
 		lines = append(lines, strings.TrimSpace(fmt.Sprintf("link %s %s %s %s", l.Action, rel(l.Path), l.Source, rel(l.MovedTo))))
@@ -1050,20 +1322,21 @@ func (m *machine) describe(c state.Changes) []string {
 }
 
 func TestAnApplyRecordsWhatItChangedAndNoContent(t *testing.T) {
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	if err := os.WriteFile(filepath.Join(m.home, ".tool.conf"), []byte("mine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	m.apply(apply.Options{ReplaceInTheWay: true})
 	got := m.applied()
 	want := []string{
-		"file created config-app-settings.json .config/app/settings.json",
-		"file created gitconfig .gitconfig",
+		"file created ~/.config/app/settings.json .config/app/settings.json",
+		"file created ~/.gitconfig .gitconfig",
 		"link made .tool.conf " + filepath.Join(m.repo, "common", "tool.conf") + " .tool.conf.pre-aqt-rig",
-		"skill linked agents/alpha .agents/skills/alpha",
-		"skill linked claude/alpha .claude/skills/alpha",
-		"step early install installed",
-		"step late after-link installed",
+		"skill linked ~/.agents/skills/alpha .agents/skills/alpha",
+		"skill linked ~/.claude/skills/alpha .claude/skills/alpha",
+		"step early installed",
+		"step late installed",
 	}
 	if lines := m.describe(got.Changes); !slices.Equal(lines, want) {
 		t.Errorf("changes:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
@@ -1083,13 +1356,13 @@ func TestAnApplyRecordsWhatItChangedAndNoContent(t *testing.T) {
 }
 
 func TestAQuietApplyRecordsNothingAndAHeldBackOneOnlyWhatItDid(t *testing.T) {
-	isolateGit(t)
+	t.Parallel()
 	m := newMachine(t)
 	quiet := rigtest.Module{
-		Dir:      "common",
-		Link:     rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
-		Generate: rigtest.Paths{{"~/.gitconfig", "gitconfig.template"}},
-		Install:  []rigtest.Step{{Name: "early", Check: "true", Run: "false"}},
+		Dir:     "common",
+		Link:    rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
+		Files:   []rigtest.File{gitconfigOf("[user]\n  name = ", rigtest.Fact("user"), "\n")},
+		Install: []rigtest.Step{{Name: "early", Check: "true", Run: "false"}},
 	}
 	m.setModule(quiet)
 	m.commitAll()
@@ -1098,8 +1371,9 @@ func TestAQuietApplyRecordsNothingAndAHeldBackOneOnlyWhatItDid(t *testing.T) {
 	if got := m.applied(); !reflect.DeepEqual(got.Changes, state.Changes{}) {
 		t.Errorf("a second apply of the same commit changed %v", m.describe(got.Changes))
 	}
-	m.write("common/gitconfig.template", "[user]\n  name = {{ user }}, edited\n")
-	m.git("commit", "-q", "-am", "edit the template")
+	quiet.Files = []rigtest.File{gitconfigOf("[user]\n  name = ", rigtest.Fact("user"), ", edited\n")}
+	m.setModule(quiet)
+	m.git("commit", "-q", "-am", "edit the file")
 	quiet.Install = []rigtest.Step{{Name: "early", Check: "true", Run: "exit 1"}}
 	m.setModule(quiet)
 	m.apply(apply.Options{Unattended: true})
@@ -1108,18 +1382,19 @@ func TestAQuietApplyRecordsNothingAndAHeldBackOneOnlyWhatItDid(t *testing.T) {
 	}
 	m.git("commit", "-q", "-am", "commit the module edit")
 	m.apply(apply.Options{})
-	if lines := m.describe(m.applied().Changes); !slices.Equal(lines, []string{"file updated gitconfig .gitconfig"}) {
+	if lines := m.describe(m.applied().Changes); !slices.Equal(lines, []string{"file updated ~/.gitconfig .gitconfig"}) {
 		t.Errorf("changes %v", lines)
 	}
 }
 
 func TestAnInterruptedApplyRecordsOnlyWhatRanBeforeIt(t *testing.T) {
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	env := m.env("main")
 	env.Print = func(_ apply.Level, label, _ string) {
-		if label == "links" {
+		if label == "link" {
 			cancel()
 		}
 	}
@@ -1128,9 +1403,7 @@ func TestAnInterruptedApplyRecordsOnlyWhatRanBeforeIt(t *testing.T) {
 	}
 	want := []string{
 		"link made .tool.conf " + filepath.Join(m.repo, "common", "tool.conf"),
-		"skill linked agents/alpha .agents/skills/alpha",
-		"skill linked claude/alpha .claude/skills/alpha",
-		"step early install installed",
+		"step early installed",
 	}
 	if lines := m.describe(m.applied().Changes); !slices.Equal(lines, want) {
 		t.Errorf("changes:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
@@ -1138,7 +1411,8 @@ func TestAnInterruptedApplyRecordsOnlyWhatRanBeforeIt(t *testing.T) {
 }
 
 func TestTheStatusOfACheckoutLeavesOutTheChangesOfAnApplyOfAnotherEvenThroughAnAlias(t *testing.T) {
-	m := newMachine(t)
+	t.Parallel()
+	m := newMachine(t).withSteps()
 	m.apply(apply.Options{})
 	if m.applied().Changes.Steps == nil {
 		t.Fatal("the first apply recorded no step")
@@ -1158,7 +1432,7 @@ func TestTheStatusOfACheckoutLeavesOutTheChangesOfAnApplyOfAnotherEvenThroughAnA
 	if _, err := apply.Run(context.Background(), env, apply.Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if lines := m.describe(other.applied().Changes); !slices.Contains(lines, "step elsewhere install installed") {
+	if lines := m.describe(other.applied().Changes); !slices.Contains(lines, "step elsewhere installed") {
 		t.Errorf("the status of the checkout that applied lost its changes: %v", lines)
 	}
 	if err := os.Remove(alias); err != nil {
@@ -1175,6 +1449,7 @@ func TestTheStatusOfACheckoutLeavesOutTheChangesOfAnApplyOfAnotherEvenThroughAnA
 }
 
 func TestChangesSavedUnderAPathThatDoesNotResolveAreNeverShown(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.apply(apply.Options{})
 	alias := filepath.Join(t.TempDir(), "alias")
@@ -1196,11 +1471,15 @@ func TestChangesSavedUnderAPathThatDoesNotResolveAreNeverShown(t *testing.T) {
 }
 
 func TestASkillLinkRemovedFromAFolderThatIsNoAgentsNamesNoAgent(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	m.apply(apply.Options{})
 	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
 	rigtest.Write(t, m.repo, m.config)
 	m.apply(apply.Options{})
+	if !m.printed("skills ~/.agents/skills: 1 unlinked") {
+		t.Errorf("apply did not report the unlinked skills:\n%s", strings.Join(m.lines, "\n"))
+	}
 	skills := m.applied().Changes.Skills
 	if lines := m.describe(state.Changes{Skills: skills}); !slices.Equal(lines, []string{"skill unlinked /alpha .agents/skills/alpha"}) {
 		t.Fatalf("skill changes %v", lines)
@@ -1214,7 +1493,21 @@ func TestASkillLinkRemovedFromAFolderThatIsNoAgentsNamesNoAgent(t *testing.T) {
 	}
 }
 
+func TestApplyReportsUnlinkedSkillsPerDroppedAgent(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.write("common/agents/skills/beta/SKILL.md", "# beta\n")
+	m.apply(apply.Options{})
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.apply(apply.Options{})
+	if !m.printed("skills ~/.agents/skills: 2 unlinked") {
+		t.Errorf("apply did not report 2 unlinked skills:\n%s", strings.Join(m.lines, "\n"))
+	}
+}
+
 func TestALaterApplyRecordsWhatItRemovedMergedAndRanInVain(t *testing.T) {
+	t.Parallel()
 	m := newMachine(t)
 	if _, err := apply.Run(context.Background(), m.env("other"), apply.Options{}); err != nil {
 		t.Fatal(err)
@@ -1222,23 +1515,186 @@ func TestALaterApplyRecordsWhatItRemovedMergedAndRanInVain(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(m.home, ".config", "app", "settings.json"), []byte(`{"model": "opus", "theme": "light"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m.write("common/settings.json.template", `{"model": "sonnet", "theme": "dark"}`)
+	m.setFile(settingsOf("sonnet"))
 	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"agents": {}, "claude": {Exclude: []string{"alpha"}}}}
 	m.setModule(rigtest.Module{
-		Dir:      "common",
-		Clean:    []string{"~"},
-		Link:     rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
-		Generate: rigtest.Paths{{"~/.gitconfig", "gitconfig.template"}, {"~/.config/app/settings.json", "settings.json.template"}},
-		Install:  []rigtest.Step{{Name: "broken", Check: "false", Run: "exit 1"}},
+		Dir:     "common",
+		Clean:   []string{"~"},
+		Link:    rigtest.Paths{{"~/.tool.conf", "tool.conf"}},
+		Files:   []rigtest.File{gitconfigOf("[user]\n  name = ", rigtest.Fact("user"), "\n"), settingsOf("sonnet")},
+		Install: []rigtest.Step{{Name: "broken", Check: "false", Run: "exit 1"}},
 	})
 	m.apply(apply.Options{})
 	want := []string{
-		"file merged config-app-settings.json .config/app/settings.json",
+		"file merged ~/.config/app/settings.json .config/app/settings.json",
 		"link removed .extra.conf",
-		"skill unlinked claude/alpha .claude/skills/alpha",
-		"step broken install failed",
+		"skill unlinked ~/.claude/skills/alpha .claude/skills/alpha",
+		"step broken failed",
 	}
 	if lines := m.describe(m.applied().Changes); !slices.Equal(lines, want) {
 		t.Errorf("changes:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// settingsRecords are records of ~/.config/app/settings.json that say aqt-rig wrote each leaf
+// where nothing was, from records whose values are written as plain JSON.
+func settingsRecords(t *testing.T, records string) state.StoreRecords {
+	t.Helper()
+	out := state.StoreRecords{Target: "~/.config/app/settings.json", Format: "json"}
+	if err := json.Unmarshal([]byte(records), &out.Records); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range out.Records {
+		for _, raw := range []*json.RawMessage{&r.Before, &r.Base} {
+			if len(*raw) == 0 {
+				continue
+			}
+			v, err := doc.FromJSON(*raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *raw, err = doc.MarshalTyped(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out.Records[i] = r
+	}
+	return out
+}
+
+// A held run applies nothing uncommitted: a draft that moves the skills to another folder neither
+// removes the links of the committed folder nor links into the draft one.
+func TestAHeldBackRunKeepsTheSkillsOfTheCommittedFolders(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.commitAll()
+	m.apply(apply.Options{})
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"agents": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) == 0 {
+		t.Fatal("the run did not hold back")
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "alpha")); err != nil {
+		t.Errorf("a held run removed a link of the committed folder: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".agents", "skills", "alpha")); err == nil {
+		t.Error("a held run linked into a folder only the draft declares")
+	}
+	st, _ := state.Open(m.home).Load()
+	if st.Skills == nil || len(st.Skills.Dirs) != 1 || filepath.Base(filepath.Dir(st.Skills.Dirs[0])) != ".claude" {
+		t.Errorf("a held run changed the recorded layout: %+v", st.Skills)
+	}
+}
+
+// A held run keeps to the skills the last apply gave each folder: a draft that widens a folder's
+// selection links nothing more.
+func TestAHeldBackRunKeepsTheSelectionOfTheLastApply(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.write("common/agents/skills/beta/SKILL.md", "# beta\n")
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {Only: []string{"alpha"}}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.commitAll()
+	m.apply(apply.Options{})
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) == 0 {
+		t.Fatal("the run did not hold back")
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "beta")); err == nil {
+		t.Error("a held run linked a skill only the draft selects")
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "alpha")); err != nil {
+		t.Errorf("a held run lost a skill the last apply linked: %v", err)
+	}
+
+	// A state written before Selected was recorded has Dirs only: the held run keeps and counts the
+	// links already in place without linking anything new.
+	if err := state.Open(m.home).Update(func(st *state.State) { st.Skills.Selected = nil }); err != nil {
+		t.Fatal(err)
+	}
+	report := m.apply(apply.Options{Unattended: true})
+	if len(report.HeldBack) == 0 {
+		t.Fatal("the run without Selected did not hold back")
+	}
+	if !m.printed("~/.claude/skills: 1 linked") {
+		t.Errorf("a held run without Selected did not count the link in place:\n%s", strings.Join(m.lines, "\n"))
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "beta")); err == nil {
+		t.Error("a held run without Selected linked a skill that was not in place")
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "alpha")); err != nil {
+		t.Errorf("a held run without Selected lost the link in place: %v", err)
+	}
+}
+
+// A held run links what the last apply selected also where the draft excludes it.
+func TestAHeldBackRunKeepsASkillTheDraftExcludes(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.commitAll()
+	m.apply(apply.Options{})
+	alpha := filepath.Join(m.home, ".claude", "skills", "alpha")
+	if err := os.Remove(alpha); err != nil {
+		t.Fatal(err)
+	}
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {Exclude: []string{"alpha"}}}}
+	rigtest.Write(t, m.repo, m.config)
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) == 0 {
+		t.Fatal("the run did not hold back")
+	}
+	if _, err := os.Lstat(alpha); err != nil {
+		t.Errorf("a held run did not link a skill the last apply selected: %v", err)
+	}
+	if !m.printed("1 newly linked") {
+		t.Errorf("a held run did not count the skill:\n%s", strings.Join(m.lines, "\n"))
+	}
+
+	// A recorded skill whose command is missing stays unlinked, though the draft excludes it too.
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}, Requires: map[string]string{"alpha": "no-such-command"}}
+	rigtest.Write(t, m.repo, m.config)
+	m.commitAll()
+	m.apply(apply.Options{})
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {Exclude: []string{"alpha"}}}, Requires: map[string]string{"alpha": "no-such-command"}}
+	rigtest.Write(t, m.repo, m.config)
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) == 0 {
+		t.Fatal("the second run did not hold back")
+	}
+	if _, err := os.Lstat(alpha); err == nil {
+		t.Error("a held run linked a skill whose command is missing")
+	}
+}
+
+// A held run takes no skill from a draft source, and does not report a removal it skipped.
+func TestAHeldBackRunTakesNoDraftSourceAndReportsNoSkippedRemoval(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	m.write("other/skills/alpha/SKILL.md", "# alpha, the draft\n")
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.commitAll()
+	m.apply(apply.Options{})
+
+	m.write("rig.yaml", "sync: {commit: [common/agents/skills, other/skills]}\nskills: {source: other/skills}\n")
+	if report := m.apply(apply.Options{Unattended: true}); len(report.HeldBack) == 0 {
+		t.Fatal("the run did not hold back")
+	}
+	if target, _ := links.Target(filepath.Join(m.home, ".claude", "skills", "alpha")); !strings.Contains(filepath.ToSlash(target), "common/agents/skills") {
+		t.Errorf("a held run linked alpha from a draft source: %s", target)
+	}
+
+	m.write("rig.yaml", "")
+	m.config.Skills = &rigtest.Skills{Agents: map[string]rigtest.Agent{"claude": {Exclude: []string{"alpha"}}}}
+	rigtest.Write(t, m.repo, m.config)
+	m.apply(apply.Options{Unattended: true})
+	if m.printed("stale removed") {
+		t.Error("a held run reported a removal it did not make")
+	}
+	if _, err := os.Lstat(filepath.Join(m.home, ".claude", "skills", "alpha")); err != nil {
+		t.Errorf("a held run removed a link: %v", err)
 	}
 }

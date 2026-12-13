@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
 	"github.com/Aquitano/aqt-rig/internal/apply"
@@ -19,19 +21,28 @@ import (
 	"github.com/Aquitano/aqt-rig/internal/secrets"
 )
 
-// printer writes one line per item: a short label, then the text.
+// printer writes one line per item: a short label, then the text. With lines set it collects
+// them for --json instead, and w discards the text a command prints besides its lines.
 type printer struct {
 	w     io.Writer
 	color bool
+	lines *[]jsonLine
 }
 
 func newPrinter(w io.Writer, color bool) printer {
-	return printer{w, color}
+	return printer{w: w, color: color}
 }
 
-var colors = map[apply.Level]string{apply.Info: "36", apply.OK: "32", apply.Warn: "33", apply.Fail: "31"}
+var (
+	colors     = map[apply.Level]string{apply.Info: "36", apply.OK: "32", apply.Warn: "33", apply.Fail: "31"}
+	levelNames = map[apply.Level]string{apply.Info: "info", apply.OK: "ok", apply.Warn: "warn", apply.Fail: "fail"}
+)
 
 func (p printer) line(level apply.Level, label, text string) {
+	if p.lines != nil {
+		*p.lines = append(*p.lines, jsonLine{levelNames[level], label, text})
+		return
+	}
 	padded := fmt.Sprintf("%-8s", label)
 	if p.color {
 		padded = "\033[" + colors[level] + "m" + padded + "\033[0m"
@@ -39,24 +50,50 @@ func (p printer) line(level apply.Level, label, text string) {
 	fmt.Fprintln(p.w, padded, strings.ReplaceAll(text, "\n", "\n"+strings.Repeat(" ", 9)))
 }
 
-// shellArg is arg as a command to copy shows it, so the shell reads it back unchanged: PowerShell
-// on Windows, POSIX sh elsewhere. An arg with anything but ASCII letters, digits and -_./: (and \
-// on Windows) goes in single quotes.
-func shellArg(arg string) string {
-	safe := "-_./:"
-	quote := strings.NewReplacer("'", `'\''`)
-	if runtime.GOOS == "windows" {
-		// PowerShell ends a single-quoted string at any of these, and reads two in a row as one.
-		safe, quote = safe+`\`, strings.NewReplacer("'", "''", "’", "’’", "‘", "‘‘", "‚", "‚‚", "‛", "‛‛")
+// envelopeVersion is the schema_version of the envelope; docs/spec.md says when it changes.
+const envelopeVersion = 1
+
+type envelope struct {
+	SchemaVersion int        `json:"schema_version"`
+	Command       string     `json:"command"`
+	ExitCode      int        `json:"exit_code"`
+	Lines         []jsonLine `json:"lines"`
+	Result        any        `json:"result,omitempty"`
+	Error         string     `json:"error,omitempty"`
+}
+
+type jsonLine struct {
+	Level string `json:"level"`
+	Label string `json:"label"`
+	Text  string `json:"text"`
+}
+
+// document prints v as the one document of --json.
+func (g *globals) document(v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
 	}
-	plain := arg != "" && !strings.ContainsFunc(arg, func(r rune) bool {
-		letterOrDigit := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
-		return !letterOrDigit && !strings.ContainsRune(safe, r)
-	})
-	if plain {
-		return arg
+	if _, err := fmt.Fprintln(g.stdout, string(data)); err != nil {
+		return err
 	}
-	return "'" + quote.Replace(arg) + "'"
+	g.printed = true
+	return nil
+}
+
+// writeEnvelope prints the envelope of cmd, unless it printed a document of its own.
+func (g *globals) writeEnvelope(cmd *cobra.Command, code int, message string) error {
+	if g.printed {
+		return nil
+	}
+	name := ""
+	if cmd != nil && cmd.HasParent() {
+		_, name, _ = strings.Cut(cmd.CommandPath(), " ")
+		if args := cmd.Flags().Args(); len(args) > 0 && slices.Contains(cmd.ValidArgs, args[0]) {
+			name += " " + args[0]
+		}
+	}
+	return g.document(envelope{envelopeVersion, name, code, append([]jsonLine{}, g.lines...), g.result, message})
 }
 
 // copyable says the paths survive in a command to copy. Output indents the line after a line
@@ -71,7 +108,7 @@ func (g *globals) homeFlag(sys *System) string {
 	if g.home == "" && sys.Getenv("AQT_RIG_HOME") == "" {
 		return ""
 	}
-	return " --home " + shellArg(sys.Home)
+	return " --home " + command.ShellArg(sys.Home)
 }
 
 func joinNames(names []string) string {

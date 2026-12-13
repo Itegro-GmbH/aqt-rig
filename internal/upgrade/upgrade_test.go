@@ -124,9 +124,64 @@ func TestAFailedUpgradeKeepsWhatChangedBeforeIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := result.Managers[0]
-	if got.Outcome != state.UpgradeFailed || !strings.Contains(got.Message, "wget: no bottle") || strings.Contains(got.Message, "more") ||
+	if got.Outcome != state.UpgradeFailed || !strings.Contains(got.Message, "wget: no bottle") || !strings.Contains(got.Message, "more") ||
 		fmt.Sprint(got.Changed) != fmt.Sprint([]state.ToolChange{{Tool: "git", From: "2.55.0", To: "2.56.0"}}) {
 		t.Errorf("result %+v", got)
+	}
+}
+
+func TestAFailedUpgradeKeepsTheCauseFromStderrAndDropsBoilerplate(t *testing.T) {
+	var progress []string
+	for i := range 30 {
+		progress = append(progress, fmt.Sprintf("mise tool%d@1.0.0 install", i))
+	}
+	stderr := strings.Join(append(progress,
+		`mise ERROR error parsing config file: C:\home\.config\mise\conf.d\common.toml`,
+		`mise ERROR Config files in C:\home\.config\mise\conf.d\common.toml are not trusted.`,
+		"Trust them with `mise trust`. See https://mise.jdx.dev/cli/trust.html for more information.",
+		"mise ERROR Version: 2026.9.18 windows-x64 (2026-09-30)",
+		"mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information",
+	), "\n")
+	m := &managers{answers: map[string][]answer{
+		miseOutdated: {{err: &command.Error{Name: "mise", Args: []string{"outdated", "--json"}, Code: 1, Err: errors.New("exit status 1"), Stderr: stderr}}},
+	}}
+	r := newRun(t, m, config.Mise)
+	result, err := upgrade.Run(context.Background(), r.env, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := result.Managers[0]
+	if got.Outcome != state.UpgradeFailed {
+		t.Fatalf("outcome = %v, want failed", got.Outcome)
+	}
+	for _, want := range []string{"mise outdated --json:", "error parsing config file", "are not trusted", "mise trust"} {
+		if !strings.Contains(got.Message, want) {
+			t.Errorf("message missing %q:\n%s", want, got.Message)
+		}
+	}
+	for _, drop := range []string{"Version: 2026", "--verbose", "tool0@"} {
+		if strings.Contains(got.Message, drop) {
+			t.Errorf("message kept boilerplate %q:\n%s", drop, got.Message)
+		}
+	}
+	if len(r.lines) != 1 || r.lines[0] != "mise failed: "+got.Message {
+		t.Errorf("printed %q, want %q", r.lines, "mise failed: "+got.Message)
+	}
+}
+
+// A manager that dumps a whole response body on one line still leaves a message of bounded size,
+// since the message goes into the report a hub receives.
+func TestAFailedUpgradeKeepsTheEndOfOneLongStderrLine(t *testing.T) {
+	stderr := "mise ERROR " + strings.Repeat("x", 10000) + " the cause"
+	m := &managers{answers: map[string][]answer{
+		miseOutdated: {{err: &command.Error{Name: "mise", Args: []string{"outdated", "--json"}, Code: 1, Err: errors.New("exit status 1"), Stderr: stderr}}},
+	}}
+	result, err := upgrade.Run(context.Background(), newRun(t, m, config.Mise).env, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Managers[0].Message; len(got) > 2100 || !strings.HasSuffix(got, "the cause") {
+		t.Errorf("message of %d bytes ends %q", len(got), got[max(0, len(got)-20):])
 	}
 }
 
@@ -139,7 +194,7 @@ func TestAPackageManagerThatHangsFailsAtItsDeadline(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, &command.Error{Name: name, Args: args, Code: -1, Err: ctx.Err(), Stderr: "mise ERROR Version: 2026.9.18 linux-x64"}
 		case <-time.After(5 * time.Second):
 			return nil, nil
 		}
@@ -149,7 +204,7 @@ func TestAPackageManagerThatHangsFailsAtItsDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := result.Managers[0]; got.Outcome != state.UpgradeFailed || !strings.Contains(got.Message, "stopped after 50ms") {
+	if got := result.Managers[0]; got.Outcome != state.UpgradeFailed || !strings.Contains(got.Message, "stopped after 50ms") || strings.Contains(got.Message, "Version:") {
 		t.Errorf("result %+v", got)
 	}
 }
@@ -179,5 +234,42 @@ func TestADryRunListsWhatIsOutdatedAndChangesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(r.store.Dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a dry run created the state folder: %v", err)
+	}
+}
+
+// The timer fires on a fixed beat, and each upgrade saves its start a few seconds after its
+// firing, sometimes sooner than the last one did. A daily upgrade still runs once a day at the
+// same firing, neither a firing late nor a firing early.
+func TestADailyUpgradeRunsAtTheSameFiringEveryDay(t *testing.T) {
+	syncTakes := []time.Duration{9 * time.Second, 6 * time.Second, 11 * time.Second, 5 * time.Second, 7 * time.Second}
+	for _, interval := range []time.Duration{time.Hour, 5 * time.Minute} {
+		t.Run(interval.String(), func(t *testing.T) {
+			store := state.Open(t.TempDir())
+			history := upgrade.History{Store: store}
+			first := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			var starts []time.Time
+			for firing := range int(10 * 24 * time.Hour / interval) {
+				now := first.Add(time.Duration(firing)*interval + syncTakes[firing%len(syncTakes)])
+				due, err := history.Due(config.Period("daily"), interval, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !due {
+					continue
+				}
+				starts = append(starts, now)
+				if err := store.Update(func(st *state.State) { st.Upgrade = &state.UpgradeResult{At: now} }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, start := range starts {
+				if want := first.Add(time.Duration(i) * 24 * time.Hour); start.Truncate(interval) != want {
+					t.Errorf("upgrade %d started at %s, want the firing at %s", i, start.Format(time.DateTime), want.Format(time.DateTime))
+				}
+			}
+			if len(starts) != 10 {
+				t.Errorf("%d upgrades in ten days", len(starts))
+			}
+		})
 	}
 }

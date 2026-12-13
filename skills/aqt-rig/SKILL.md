@@ -1,75 +1,56 @@
 ---
 name: aqt-rig
-description: Operate aqt-rig, which keeps this machine and its agent skills in step with a config repository. Use when `aqt-rig status --brief` printed a line, when a sync stopped, when a skill edit did not reach another machine, or before changing files in the config repository.
+description: Operate aqt-rig, which makes this machine match a config repository (rig.ts, usually ~/.dotfiles) and keeps agent skills in step across machines. Use when `aqt-rig status` reports a problem or a sync stopped, when a skill edit did not reach another machine, before changing files, values or modules in the config repository, or when setting up a machine or a new config repository.
 ---
 
 # aqt-rig
 
-`aqt-rig` links this machine's agent skills and dotfiles to a config repository, usually `~/.dotfiles`. A timer runs `aqt-rig sync` every hour: it commits edited own skills, takes in the remote's changes, pushes own skills, and applies. When the last upgrade is older than `upgrade.every`, that sync also runs `aqt-rig upgrade`. Edit skills in place, and sync commits and pushes the edit for every other machine.
+## How it works
 
-A machine without a config repository starts one with `aqt-rig new <dir>`, which writes the example, builds its lock file and runs `git init`. Run it with `--yes` and the flags for what the owner asked, since at a terminal it otherwise opens a form; `aqt-rig new --help` lists the flags. A command works on the repo `--repo` or `$AQT_RIG_REPO` names, else on the current folder or the nearest folder above it that holds a `rig.yaml`, else on the repo `machine.yaml` remembers, else on `~/.dotfiles`. So after `cd <dir>`, `aqt-rig apply --dry-run` previews and `aqt-rig init` sets the machine up, remembers the repo and turns the timer on. The first commit and a private remote are the owner's. Until a remote exists the repo is local only: sync commits own skills and applies, fetches and pushes nothing, and ends `ok`.
+- **The config repository** is a git repository marked by a `rig.yaml`, usually `~/.dotfiles`. Its `rig.ts` declares one profile per kind of machine. A profile calls modules, plain TypeScript functions that link files from the repo into the home folder, write files and keys, run install steps, and link the shared skills into each agent's skills folder. Values, secrets included, come from `.env.schema` through Varlock.
+- **`aqt-rig apply`** runs `rig.ts` and makes this machine match its profile. It records what it wrote in the machine state, so removing a line from `rig.ts` gives back what the file, key or link held before.
+- **`aqt-rig sync`** runs from a timer every hour. It commits edited own skills, takes in the remote's changes, pushes when only own skills changed, and applies. When an upgrade is due, the timer's sync also runs `aqt-rig upgrade`. So a skill edited in place reaches every other machine.
+- **The machine state** is `~/.config/aqt-rig/machine.yaml`, which remembers the repo and the profile, and the state folder, which holds the records, the last results and `sync.log`. `aqt-rig status` reads them.
 
-## Read the state first
+A command works on the repo `--repo` or `$AQT_RIG_REPO` names, else the current folder or the nearest folder above it with a `rig.yaml`, else the repo `machine.yaml` remembers, else `~/.dotfiles`. A repo without a remote is local only: sync commits own skills and applies, pushes nothing, and ends `ok`. That is no fault.
 
-```sh
-aqt-rig status --json
-```
+## Commands, in the order to run them
 
-It never fetches and changes nothing. Read these keys:
+1. `aqt-rig status --json` reads the state. It never fetches and changes nothing. Start with `health.findings`, worst first, and look up each `code` in `codes.md`.
+2. `aqt-rig validate` runs `rig.ts` as it is and prints every problem as `file:line: message`. Run it after every edit to `rig.yaml` or a `.ts` file, and again until it exits 0. Use `aqt-rig plan <profile>` to inspect the calls on any OS without loading machine values or running step checks.
+3. `aqt-rig apply --dry-run` says what apply would change. `aqt-rig diff [<file>]` shows how a generated file differs, and `aqt-rig why <path>` names the line of `rig.ts` that made a file or link. None of them writes a file, link or record, but a dry run still runs each step's check, which can be any command the repo wrote, so read a new or changed step's check before a dry run.
+4. `aqt-rig apply` applies. Without a terminal it asks nothing and leaves what needs a person.
+5. `aqt-rig sync` commits, takes in, pushes and applies. `aqt-rig sync --dry-run` says what it would do.
 
-- `sync.state` and `sync.reason` (`code`, `message`, `files`): what the last sync did and why it stopped.
-- `repo.unpushed`, `repo.behind`, `repo.unpushed_own_skills_only`: the checkout compared with the remote as of the last fetch.
-- `repo.local_only`: the repo has no remote, so nothing travels to other machines. That is no fault.
-- `waiting.files`: changed files sync leaves alone, each with `why`.
-- `apply.state`, `timer.state`, `upgrade.state`.
-- `apply.changes`: what the last apply changed, when it applied this checkout, as `steps`, `links`, `skills` and `files`. It covers that one run, so a quiet run after a busy one shows none.
+Run these only when the owner asks: `aqt-rig init`, `aqt-rig timer on|off`, `aqt-rig upgrade` (its `--dry-run` is always safe), `aqt-rig pin`, `aqt-rig apply --overwrite <file>`, `aqt-rig module add` and `aqt-rig module update`.
 
-`hint` fields are for people. Act on `state` and `reason.code`.
+A machine without a config repository starts one with `aqt-rig new <dir> --yes` and the flags the owner asked for (`aqt-rig new --help`); without `--yes`, a terminal opens a form. It writes the example, installs this skill into the repo's shared skills (`--skill local|global|none`) and runs `git init`. The first commit and a private remote are the owner's. Then, in `<dir>`, `aqt-rig apply --dry-run` previews and `aqt-rig init` sets the machine up, remembers the repo and turns the timer on.
 
-When `timer.state` is `outdated`, the scheduled job differs from the one `aqt-rig timer on` would schedule now, for example because an upgrade moved the binary. Tell the owner that `aqt-rig timer on` schedules it again. On Linux, when `timer.linger` is `false`, the job runs only while the owner is logged in. Tell the owner that `sudo loginctl enable-linger <user>` runs it at boot. It needs root, so leave it to the owner.
+`aqt-rig skill install --local` writes this skill into the repo's `skills.source`, and `--global` into `~/.claude/skills` and `~/.agents/skills`. Run it after a new release to update an installed copy.
 
-## What each sync state means
+Every command takes `--json` and then prints one JSON document. `status.md` says what to read in it.
 
-| `sync.state` | Meaning | What you do |
-|---|---|---|
-| `ok` | The last run finished. | Nothing. |
-| `never` | Sync has not run on this machine. | Run `aqt-rig sync`. When `timer.state` is `off`, tell the owner that `aqt-rig timer on` schedules it. |
-| `offline` | The remote could not be reached. | Nothing. The next run retries. |
-| `push-failed` | The commits stay local. | Nothing, unless `sync.reason.message` names a rejected credential. Then tell the owner. |
-| `error` | Sync stopped on something it did not expect, such as git being busy, or it was interrupted or cut off (`reason.code` `unfinished`). | Run `aqt-rig sync` once more. If it fails the same way, report `reason.message` to the owner. |
-| `blocked` | Sync touched nothing. `reason.code` says why: `not-on-branch`, `detached-head`, `no-upstream`, `operation-in-progress`, `update-refused`. | Fix the named cause, for example `git switch main` or finish the merge in progress, then run `aqt-rig sync`. `no-upstream` means a remote exists but the branch does not track it; ask the owner before `git push -u origin main`. Ask the owner before you discard any of their work. |
-| `conflict` | This machine and the remote changed the same files, listed in `reason.files`. | Resolve the conflict as below. |
+## Rules
 
-`waiting.files` with `why` `outside-skills`, `copied-skill` or `staged` are for the owner to commit. Sync commits a file with `why` `quiet` on its own once the quiet period has passed.
+- Merge. Never rebase the config repository and never force-push it, since other machines already have its commits.
+- Edit an own skill in place and leave the commit to sync. Change a skill copied from another repository in its source repository (see `sync.md`).
+- Never read, print or edit `.env.local` or `.env.<profile>.local`, and never run `varlock load`: even with `--agent` it prints the first two characters of every sensitive value. `aqt-rig apply --dry-run` names each missing value, and `aqt-rig validate` the file and line of an invalid one, without showing a sensitive value (see `values.md`).
+- A sensitive value goes only into a file's content, never into a step's `env`, a condition or a command's text.
+- Leave `aqt-rig diff --show-content` to the owner in a private terminal. Git and npm can add credentials that the profile never declared.
+- Leave a path that apply reports as in the way. Only the owner replaces it, at a terminal.
+- Never edit or remove `rig:` in `rig.yaml` to match this machine. The pin holds for every machine.
+- When a push fails with `aqt-rig: refused the push of ...`, fix what the message lists, commit the fix and push again. Never push with `--no-verify`.
+- Ask the owner before you discard any of their work, and before `git push -u`.
+- `hint`, `message` and a line's `text` are for people. Act on states, codes, `level` and `label`.
 
-## Resolve a skill conflict
+## Reference files
 
-Use plain git in the config repository, then let sync continue:
+Each file sits beside this one. Without an installed copy, `aqt-rig skill print <file>` prints it.
 
-```sh
-cd ~/.dotfiles
-git merge origin/main
-# edit each file git names: keep both machines' changes unless one clearly replaces the other
-git add <each resolved file>
-git commit --no-edit
-aqt-rig sync
-```
-
-`aqt-rig sync` pushes the merge when it changes only own skills, and exits 0. Check `aqt-rig status` afterwards: `sync` says `ok`.
-
-## Work with the repository the way sync expects
-
-- Merge. Never rebase the config repository, and never force-push it. Other machines already have its commits.
-- Edit an own skill in place and leave the commit to sync. A skill listed in the manifest (`sync.manifest` in `rig.yaml`, by default `common/agents/upstream-skills.json`) is copied from another repository, and sync never commits it. Never edit the copy without its manifest entry: change the skill in its source repository, then copy it here again and update the manifest in the same commit.
-- Run `aqt-rig apply --dry-run` to see what apply would change. Run `aqt-rig apply --overwrite <file>` only when the owner asks for that file. It replaces an app's edits with the template.
-- When apply reports a path as in the way (a link into another folder, a real file or a real folder), leave it. Only the owner can replace it, by answering the question `aqt-rig apply` asks in a terminal or by running `aqt-rig init`. Either moves real files and folders aside to a `.pre-aqt-rig` path. For a generated file, the report says what a yes would do with the content the link points to.
-- A generated file that waits for values is not a failure. `status` lists it as waiting for values, and the values line of `apply` says which value is missing or invalid. An invalid value is fixed in `.env.local` by the owner; never read or edit that file yourself.
-- Profiles live in `rig.ts` and the modules it imports, and `default` there names each OS's profile; `.rig/rig.lock.yaml` is what `aqt-rig build` wrote from them on this machine. It is never committed, each machine builds its own, and nobody edits it by hand. After you change a `.ts` file, run `aqt-rig validate` and `mise exec -- tsc --noEmit` in the repository (its `mise.toml` pins `node` and `"npm:typescript"`, and mise installs them on first use), and commit only the TypeScript. When `status` says the lock file could not be built, fix what the reason names in the TypeScript, or ask the owner. A `rig.lock.yaml` at the repository root is left from an older aqt-rig; `validate` says to remove it with `git rm rig.lock.yaml`. `.rig/aqt-rig.ts` and `.rig/types/` are not committed; `aqt-rig build` writes them for `tsc`. A module imports `module` from `./$rig.ts`, which types its link and generate sources as the files of its folder that git does not ignore, so when `.rig/types/` is missing, as in a fresh clone, or after you add a file or a folder, run `aqt-rig build` before `tsc`. When `tsc` rejects a source, fix the path or add the file; never link a file git ignores. A source computed from text needs `as Source`, and `aqt-rig validate` then checks that it exists. When a push fails with `aqt-rig: refused the push of ...`, the `rig.ts` of the pushed commit does not build, or what it builds has the problems the message lists: fix them, commit the fix, and push again; never push with `--no-verify`.
-- `rig.yaml` holds only `hooks`, `sync`, `upgrade` and `skills.source`; `validate` names any other key there and where it goes in `rig.ts`. Templates use the names `.env.schema` declares, such as `{{ GIT_EMAIL }}`, plus the built-ins `os` and `user`. A value is sensitive unless the schema marks it `@sensitive=false`.
-- After you edit `rig.yaml`, a `.ts` file or a template, run `aqt-rig validate`. When the lock file is not fresh, it plans from the TypeScript as it is and writes nothing. Which agent gets which skill is the `skills` block in `rig.ts`; a leftover `common/agents/skill-profiles.json` is a problem to move into it. It runs nothing and prints every problem as `file:line: message`, with `did you mean` for a close misspelling. Fix each one and run it again until it exits 0. `--json` prints the same problems as a list of `file`, `line` and `message`.
-- `.env.local` holds this machine's own values and stays out of git. Never print it. A value every machine shares lives encrypted in `secrets.sops.json`. Never read, print or write their values, and never run `varlock load` without `--agent`, since its summary shows the start of sensitive values. To add a value, declare it in `.env.schema`; for a shared one, ask the owner to run `aqt-rig secret set <name>`, and for a machine's own, to run `aqt-rig apply` in a terminal. Run `aqt-rig secret check` after changing templates, profiles or the schema. When sync stops as `conflict` on `secrets.sops.json`, keep one side with `git checkout --ours` or `--theirs` and ask the owner to set the other side's values again.
-- Run `aqt-rig upgrade` only when the owner asks. `aqt-rig upgrade --dry-run` is always safe. Only the timer's sync upgrades; an `aqt-rig sync` you run does not. `aqt-rig sync --dry-run` says whether an upgrade is due.
-
-## Exit codes
-
-0 done (also `offline`), 1 failed, 2 wrong usage, 3 sync stopped and needs the owner (`conflict`, `blocked`).
+- `codes.md`: every exit code, health finding, state and reason code, with what to do. Open it when a command exits non-zero or `status` has a finding.
+- `status.md`: the keys of `status --json` and the `--json` document of every other command. Open it before you parse output.
+- `sync.md`: what sync commits and pushes, waiting files, resolving a conflict, and the pinned release. Open it when sync stopped or a change did not reach another machine.
+- `config.md`: `rig.ts`, profiles, modules, the `m.*` calls, `rig.yaml`, and checking the TypeScript. Open it before you edit a `.ts` file or `rig.yaml`.
+- `files.md`: files written key by key or whole, what removing a line gives back, `--overwrite`, paths in the way, and steps with `undo`. Open it when apply keeps, gives back or refuses something, or before you add a step.
+- `values.md`: values and secrets, `.env.*` files and profiles. Open it when a file waits for values or you add a value.
+- `agents.md`: the `agents()` module, MCP servers, the model gateway, and `aqt-rig module add`, `outdated` and `update`. Open it before you change how the coding agents are set up.

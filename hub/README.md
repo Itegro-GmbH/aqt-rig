@@ -1,161 +1,217 @@
-# aqt-rig hub
+# Argus
 
-The server that machines report their aqt-rig status to. It lists every enrolled machine with its
-health, hands out the command that enrolls a new one, and takes the reports that
-[`docs/spec.md`](../docs/spec.md#report) defines: after every `init`, `sync`, `apply` and `upgrade`,
-a machine POSTs its `status --json` with its own bearer token.
+For Itegro deployment and rollback, see [Coolify and Cloudflare Access](ITEGRO.md).
 
-One container, no database server: the hub keeps its state in one JSON file in `/data`.
+Argus is the optional dashboard for aqt-rig. It shows rig reports, machine readings and jobs. The hub runs as one Node process with a SQLite database. Each Linux, macOS or Windows worker makes outbound requests to that process. The hub never needs a login on a worker.
 
-## What it shows
+The CLI and agent skill use the name `rig-hub`. Existing workers and submitters keep their credentials, configuration and machine IDs.
 
-| Health | When |
+## Try it locally
+
+Use Node 26, Git and Bun 1.4.5. Run these commands from the folder containing this README. You can copy the entire `hub/` directory into your own repository. It includes the report schema, TypeScript definitions, sample data and Docker build context. Rig checks the two generated files in `src/contract/` against its Go types in CI.
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run build
+node dist/trial.mjs
+```
+
+If the bundles already exist, only the last command is needed. The trial binds a random loopback port and prints its URL. It uses a temporary repository, an in-memory database and one real local worker. Keep the terminal open.
+
+1. Open the printed Forge URL. Once `local-trial` appears, choose **Send job** and **Queue job**. The clean commit prints `From the commit`.
+2. Run the exact CLI command printed by the trial in a second terminal. The test should print `From the uncommitted patch`. Open the new job in Forge to compare the revision, patch size, log and exit code.
+3. Choose **Sample fleet** in the hub menu for two Linux servers, two MacBooks and a Windows desktop. Try a simulated job or edit **Agents**, **Instructions** and download the reviewed patch. The sample never calls the API. You can also open `dist/index.html` directly.
+4. Stop the trial with Ctrl+C. This removes its temporary files. Use the persistent service below for real client tokens.
+
+In this folder, `bun run lint` runs Oxlint with the `@nkzw/oxlint-config` preset. `bun run check` runs the type check, lint, build, size report and tests.
+
+## Try CLIProxyAPI without an account
+
+From `hub` in the checkout, run the following command with Docker Compose.
+
+```sh
+docker compose -f compose.pilot.yaml up --build
+```
+
+Open [Router on the local pilot](http://127.0.0.1:8788/#router). The first build downloads the pinned CLIProxyAPI 8.1.23 release and checks its SHA-256. The Linux image supports amd64 and arm64. The pilot runs a real proxy with the Argus observer and a simulated provider inside one container. Only the dashboard port is published to the host, on loopback. It uses no existing login or provider key.
+
+Expect three calls. A Responses request and a streamed Chat Completions request succeed. A third request deliberately returns HTTP 400. Choose **Failed** to inspect it. Choose **Run pilot again** to repeat the sequence. The chart fills as calls arrive. The times measure this local test provider. Stop with Ctrl+C. The pilot keeps its data in memory and its temporary config in a RAM-backed folder.
+
+For a real account, follow [the observer guide](observer/README.md) and [the opt-in Rig modules](rig/README.md). The regular hub image contains neither the proxy nor a model provider.
+
+## Upgrade from `examples/hub/`
+
+Git moves the tracked files to `hub/` and leaves your local files in `examples/hub/`. Stop the old Hub and any gateway before the first start from the new folder. Back up the data and settings. If a destination already exists, compare the two copies before moving anything.
+
+### Docker Compose
+
+1. Move `examples/hub/settings/` to `hub/settings/`. If you use the gateway, move `examples/hub/gateway/` to `hub/gateway/` too. Preserve ownership and permissions so the containers can still read `proxy.secret`, `settings.json`, `observer.token` and `gateway/config.yaml`.
+2. Restart from `hub/` using the same Compose files and project name. Both folders default to project `hub`, which reuses the `hub_hub-data` volume. Keep any custom project name and leave the volume in place.
+
+### Node
+
+1. In `hub/`, run the [install and build commands](#try-it-locally), `bun install --frozen-lockfile --ignore-scripts` and `bun run build`. Set the service working directory to `hub/` and its command to `node dist/server.mjs`.
+2. Keep `HUB_DATA` pointing at the same absolute directory. If you used the default, move the entire `examples/hub/data/` directory to `hub/data/` while the Hub is stopped, or set `HUB_DATA` to the old directory's absolute path.
+3. Check `HUB_SETTINGS`, `HUB_PROXY_SECRET_FILE` and file paths inside the settings JSON, including `router.observerTokenFile`. Node resolves relative paths from the service working directory. Update them to reach the existing files before restarting.
+
+For either setup, check that your existing machines and job history appear before enrolling another worker.
+
+## Start a persistent hub
+
+Run `node dist/server.mjs` from this folder. Open [the local hub](http://127.0.0.1:8787). The default operator interface trusts local access and binds to IPv4 loopback. Use it on a machine where you trust the other local users. Set `HUB_DATA` to choose the database directory (default `./data`), `PORT` to change the port and `HUB_SETTINGS` to point to a JSON settings file.
+
+The live view starts empty. The sample at `/demo` uses the same frontend with separate in-memory data. The header shows which mode is active.
+
+### Docker behind your existing access proxy
+
+1. Create a private `settings` directory here. Put a new random shared secret in `settings/proxy.secret`. Use the same value in the authenticated proxy's header configuration. Create `settings/settings.json` containing `{}` to start without integrations. Add sections from [the settings example](settings.example.json) as needed. Ensure the container's `node` user (UID 1000) can read these files.
+2. Run `docker compose up --build` from `hub`. Compose publishes only `127.0.0.1:8787` on the Docker host. It mounts the settings read-only and stores the database in the `hub-data` volume. The health endpoint is `/healthz`.
+3. Route a dedicated HTTPS origin to the hub. Set the following policies in your SSO or private access proxy. Strip any incoming `X-Rig-Hub-Proxy` before adding your own header. Keep the backend port private.
+
+| Request | Proxy policy |
 | --- | --- |
-| `failing` | sync stopped (conflict, blocked, error), apply failed or could not run, aqt-rig could not collect its status, or the report names another machine than its token's |
-| `silent` | no report for three sync intervals (three hours by default): the machine is off, offline, or its timer does not run |
-| `attention` | the machine runs, but something needs a person: pushing own skills fails, files in the way, the timer off or outdated, linger off, an extension failed, a failed upgrade, templates waiting for values |
-| `waiting` | added, and no report yet |
-| `ok` | nothing to do |
+| Browser pages, downloads and operator API calls | Authenticate the operator and inject `X-Rig-Hub-Proxy` with the shared secret. Preserve the browser's `X-Rig-Hub` header. |
+| `POST /api/report` and `POST /api/worker/*` | Forward the worker's `Authorization: Bearer …` unchanged. No interactive sign-in or redirects. |
+| `POST /api/router/observe` | Only when the observer is enabled, forward its dedicated bearer token unchanged. Keep all other Router endpoints behind operator access. |
+| `/api/offers` and `/api/jobs` including job subpaths | Forward submitter bearer requests without an interactive sign-in. Send browser requests through the operator policy. |
+| `GET /healthz` | Returns only `ok`. |
 
-Each machine's page shows the reasons, the last 50 reports and the last `status --json`.
+Setting `HUB_PROXY_SECRET_FILE` makes the service listen on all container interfaces and require the proxy header on operator routes. Keep the database on one service instance. It stores reports, file paths, job output and queued patches. Protect the volume and its backups accordingly.
 
-A machine in the hub is one account on one computer, since aqt-rig sets up one home folder. Name
-it so: `devbox-vincent`, `mbp-vincent`.
+## Enroll a worker
 
-## Enrolling a machine
+Choose **Connect machine** on Overview or **Connect client** in Maintenance. Pick **Worker** and enter the **Machine ID**. It must equal the machine's Rig ID, which is `machine.id` in `aqt-rig status --json`. An ID has 1 to 64 letters, digits, dots, underscores or hyphens. The hub shows this ID as the machine's name. It never renames a machine and never matches by hostname. Download `worker.token`, `worker.json` and `rig-hub.cjs` together to a private folder on that machine. The hub shows the download once and stores a hash. Restrict token files to the account running the client.
 
-1. In the hub: **Add machine**, with an id and, optionally, the profile `init` applies, from a
-   dropdown of the config repo's profiles (see [Profiles](#profiles)).
-2. The hub shows a command once. Run it on the machine, as the account aqt-rig sets up:
+```sh
+node rig-hub.cjs --config worker.json worker
+```
 
-   ```sh
-   curl -fsSL https://hub.example/install/<code> | sh
-   ```
+### Icon and color
 
-   It installs the pinned aqt-rig release into `~/.local/bin`, checked against the release's
-   `checksums.txt`, and runs
-   `aqt-rig init --id <id> --report-url <hub>/api/report --report-token-file <file> --install-tools auto [--profile <p>] <config repo>`.
-   `init` writes `machine.yaml` and `report.token` itself and sends its first report. A config
-   repo that needs a login, such as a private GitHub repo, needs it first:
-   `gh auth login`, then `gh auth setup-git`. The script stops with that hint when git cannot read
-   the repo, and refuses to run as root.
-3. The command works for 24 hours or until the machine's first report. Each fetch makes a new
-   token and the one before stops working, so a run that failed half way can simply run again.
-   **New install command** on the machine's page makes a new one, for example to move the
-   machine's token after a reinstall.
+Each machine gets a badge, which is one of 10 icons in one of 10 colors. The hub derives the pair from a hash of the ID, so the same ID always gets the same badge. There are 100 pairs, so two machines can share one. With 12 machines the odds of a shared pair are about even.
 
-**Remove** stops the hub from taking the machine's reports. aqt-rig keeps running on the machine;
-to stop its reports there, remove `report` from `~/.config/aqt-rig/machine.yaml`.
+The badge appears next to **Machine ID** as soon as the ID is valid. Open **Icon and color** to choose another pair before you create the token. Later, open the machine and choose **Change icon and color**. **Reset to Auto** returns to the derived pair. The hub stores a chosen pair with the machine, so every browser shows it. The ID stays the same. A submitter has no badge.
 
-## Configuration
+### What a worker sends
 
-| Variable | Default | |
+A worker token authorizes three kinds of data. They arrive separately, and a machine can send any subset.
+
+| Data | Sender | Timing |
 | --- | --- | --- |
-| `AQT_RIG_HUB_PUBLIC_URL` | (required) | Where people and machines reach the hub, such as `https://rig.example`. https, or http only to localhost, since aqt-rig reports only over https to another machine |
-| `AQT_RIG_HUB_CONFIG_REPO` | (required) | The git URL the install script runs `init` with |
-| `AQT_RIG_HUB_ACCESS_TEAM` | (required) | The Cloudflare Zero Trust team domain, such as `acme.cloudflareaccess.com` (or just `acme`) |
-| `AQT_RIG_HUB_ACCESS_AUD` | (required) | The Application Audience (AUD) tag of the hub's Access application (its settings in Zero Trust → Access → Applications) |
-| `AQT_RIG_HUB_AQT_RIG_VERSION` | `0.3.1` | The aqt-rig release the install script installs |
-| `AQT_RIG_HUB_RELEASES` | `https://github.com/Aquitano/aqt-rig/releases/download` | Where the releases are, one folder per `v<version>` |
-| `AQT_RIG_HUB_ADDR` | `:8080` | Where the hub listens |
-| `AQT_RIG_HUB_DATA` | `/data` | The folder for `hub.json`, `session.key` (the key that signs the forms' tokens), the deploy key and the checkout of the config repo |
-| `AQT_RIG_HUB_NO_LOGIN` | | `1` lets anyone in. Only with an `ADDR` on a loopback address, for trying the hub on one machine |
+| Heartbeat | `rig-hub.cjs worker` | Every five seconds. It carries the readings, the slot count, the IDs of running jobs and the advertised jobs. The hub shows a worker as offline 45 seconds after the last one. |
+| Advertised jobs | `rig-hub.cjs worker` | The worker reads `projects` from its JSON and each checkout's HEAD once a minute. It sends the list inside the heartbeat. It skips a project whose HEAD it cannot read and logs the reason. |
+| Rig report | `aqt-rig` | After init, sync, apply and upgrade, once the machine has the report flags below. The worker process plays no part in it. |
 
-The hub lists every missing or wrong variable when it refuses to start.
+A submitter token belongs to a CLI or an agent and not to a machine. It can list advertised jobs and queue, read and cancel jobs. It cannot send heartbeats or reports, and a worker token cannot queue jobs.
 
-## Profiles
+### Worker settings
 
-**Add machine** offers the profiles of the config repo in a dropdown, with each one's OS, and
-refuses a name the repo does not declare. When the form opens, and its list is older than a
-minute, the hub fetches the tip of the repo's default branch into `/data/config-repo` and builds
-its `rig.ts` with aqt-rig's own engine, as a machine does. A read that fails keeps the profiles of
-the last one that worked and says why on the form; with none, the profile is a text field.
+A fresh worker sends telemetry only. Edit its JSON and restart the process to add named jobs and file inventory. [The worker example](worker.example.json) shows Go tests, a compilation check, a build and three agent profiles. Remove unused entries. Each command is an argument array. Use native executables on Windows or put the interpreter first. Relative paths resolve from the client JSON. `~/` means the current user's home. The client rejects a key it does not know, at any depth, prints the key's path and exits with code 1. One worker advertises at most 256 jobs across all projects.
 
-The hub fetches an https URL without a login first, and then over SSH with its own deploy key, an
-ed25519 key it makes in `/data/deploy_key` on first start. A private repo needs that key, which
-the form shows under **How the hub reads the profiles** and the log names at start. On GitHub:
-the repo's Settings → Deploy keys → Add deploy key, without write access. The key reads one repo
-and never expires; there is no token to set or renew.
+| Setting | Meaning |
+| --- | --- |
+| `url` | The root origin the machine can reach. Use HTTPS beyond localhost. |
+| `slots`, `reserveGiB` | Maximum parallel jobs and minimum free space. Defaults are one job and 10 GiB. |
+| `volume` | A path on the filesystem to measure. Defaults to the home folder. Pick the volume holding the worker's temporary worktrees for disk protection. |
+| `onBattery` | Set to `true` to accept jobs while on battery. The default pauses new work when battery use is detected. |
+| `configRepo` | Optional local config checkout. The collector reports its Git HEAD for rollout tracking. |
+| `turnstashId` | Optional Turnstash machine UUID from **Tokens**, **Machines**. The worker reports this ID so Machines can show when Turnstash last heard from it. |
+| `agents` | Instruction files and skill directories to compare by Git blob hash. The collector sends names and hashes only. |
+| `projects` | A local Git checkout and named commands per project. `fetch: true` allows a missing commit to be fetched from that checkout's `origin`. Fetching defaults to off. |
 
-## Logging in: Cloudflare Access
+Each heartbeat reports CPU, memory, one volume, network and host disk rates, and available GPU, fan, battery and temperature readings. Unsupported readings show N/A. Each machine has a single revocable worker token. Reserve it in Machines to let current jobs drain. Revoke a lost token in Maintenance before issuing a replacement.
 
-People reach the hub's pages through [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-public-app/):
-its policy decides who may, with any of its login methods. The hub has no login of its own. It
-checks the token Access adds to every request it lets through (the `Cf-Access-Jwt-Assertion`
-header): signed with the team's keys, issued by the team, for the hub's application, not expired,
-and naming a person by email. A request without one, such as one that reaches the server around
-Cloudflare, gets no page.
-
-Machines cannot log in to Access, so the paths they use must bypass it. In Zero Trust → Access →
-Applications:
-
-1. **The hub** (self-hosted): the hub's hostname, such as `rig.example`, and an Allow policy for
-   the people who may use it. Copy its **Application Audience (AUD) tag** into
-   `AQT_RIG_HUB_ACCESS_AUD`.
-2. **The machines' paths** (self-hosted): the same hostname with the paths `api/report` and
-   `install/*`, and one policy with the action **Bypass**, include **Everyone**. The more specific
-   path wins over the hub's application. These paths take no login: the report token or the
-   install code is the credential.
-
-Check it from a machine that is not logged in:
+For rig reports, use these flags on the machine's next normal `aqt-rig init`. The command also applies the config and normally enables its timer. Keep your usual profile, repo and timer flags.
 
 ```sh
-curl -sI https://rig.example/ | head -1                     # Access's login: 302 to cloudflareaccess.com
-curl -sI https://rig.example/install/x | head -1            # the hub: 404
-curl -s -o /dev/null -w '%{http_code}\n' -X POST https://rig.example/api/report   # the hub: 401
+aqt-rig init --id macbook-pro --report-url https://hub.example.org/api/report --report-token-file worker.token
 ```
 
-**Log out** opens `/cdn-cgi/access/logout`, which ends the Cloudflare Access session.
+If you re-enroll the same worker ID, Argus keeps its report history. Rig stores its own copy of the token. Include `--report-token-file worker.token` with the new file on your next `aqt-rig init`, even if the collector is already online. Check that the last accepted report advances.
 
-## Running it
+### When a worker is online but its Rig report is missing
 
-The image is `ghcr.io/itegro-gmbh/aqt-rig-hub`, built for amd64 and arm64 by
-[`.github/workflows/hub.yml`](../.github/workflows/hub.yml): `:main` and `:sha-<commit>` from
-`main`, `:<version>` from a `hub-v<version>` tag. Pin a `sha-` or version tag in production.
+A heartbeat tells Argus the worker is running. Rig reports are optional and arrive separately. Open **Machines** and select the worker to see its last heartbeat, its last accepted report and any later rejection.
 
-[`docker-compose.yml`](docker-compose.yml) runs it with a volume for `/data`. Put it behind a proxy
-that terminates TLS, such as Coolify's Traefik, at the public URL. Back up the volume: it holds the
-machines, their token hashes and the history.
+- **No report yet.** If you enabled reports, check the URL, the worker token and the last Rig command's output. Argus cannot attribute a request that never reached it or failed authentication.
+- **Report rejected.** Compare `machine.id` in `aqt-rig status --json` with the worker ID. For a schema mismatch, check `aqt-rig --version`. If Rig sends a newer schema, update Argus. If Argus now reads a previously rejected schema, check for a fresh report after the next normal `sync` or `apply`.
+- **Rig 0.5.0 sends schema 7.** This Argus build reads schema 8. Follow the [Rig 0.6.0 upgrade steps](https://github.com/Aquitano/aqt-rig/blob/main/docs/releases/v0.6.0.md#upgrading-from-050). A timer stores the binary path, which can change during an upgrade. Only on machines with scheduled sync, run `aqt-rig timer off` before upgrading and `aqt-rig timer on` with the new binary afterward.
+- **Collection failed.** Argus accepted the report, but Rig could not collect the machine's status. Run `aqt-rig status --json` on that machine to investigate.
+- **Overdue.** Argus warns after three sync intervals when the timer is on or outdated. If the timer state is unknown, Argus checks whether the latest report came from a scheduled run. With the timer off, the last accepted report keeps its age and never goes overdue.
 
-Locally, without Docker and without a login:
+Neither `status` nor a dry run sends a report. The next accepted report from a normal `init`, `apply`, `sync` or `upgrade` clears the rejection. Argus keeps the latest rejection separate from the 96 accepted events per machine. See the [report schema](src/contract/report.schema.json) and [sender behavior](https://github.com/Aquitano/aqt-rig/blob/main/docs/spec.md#report).
+
+## Submit work from an agent
+
+Use a separate **Submitter** token. Save its JSON and token in a private folder. The CLI accepts `--config` and `RIG_HUB_CONFIG` and defaults to `~/.config/rig-hub/client.json`. Choose **Argus · Connections** in the page footer, then **Agent skill**, to download the [agent skill](skills/rig-hub/SKILL.md). Install it as `rig-hub/SKILL.md` in a skill directory your agent reads.
 
 ```sh
-AQT_RIG_HUB_ADDR=127.0.0.1:8080 AQT_RIG_HUB_DATA=./hub-data AQT_RIG_HUB_NO_LOGIN=1 \
-AQT_RIG_HUB_PUBLIC_URL=http://127.0.0.1:8080 AQT_RIG_HUB_CONFIG_REPO=https://github.com/you/rig.git \
-go run ./cmd/aqt-rig-hub
+node rig-hub.cjs -c submitter.json offers --json
+node rig-hub.cjs -c submitter.json run aqt-rig test --repo /path/to/aqt-rig --dry-run --json
+node rig-hub.cjs -c submitter.json run aqt-rig test --repo /path/to/aqt-rig --wait --json
+node rig-hub.cjs -c submitter.json status <job-id> --json
+node rig-hub.cjs -c submitter.json watch <job-id> --json
+node rig-hub.cjs -c submitter.json cancel <job-id> --json
 ```
 
-`aqt-rig-hub healthcheck` asks the hub on this machine whether it answers; the image uses it as its
-health check.
+**Only grant submitter access to trusted agents.** A named job can execute code in its input, including a submitted patch. A detached worktree isolates checkout changes. The command still runs with the worker account's OS permissions. Use a dedicated low-privilege account or disposable machine for builds. Exclude secrets from the checkout, tracked changes and command output.
 
-## Security
+- The web form submits a clean advertised commit. The CLI includes the working tree's net tracked changes against HEAD, including staged and binary edits. Use `--include path/to/new-file` for specific non-ignored untracked files. Resolve conflicts first. The patch limit is 4 MiB.
+- Each worker needs the exact commit locally or fetchable from its origin. An unpushed commit available only on the submitter cannot run elsewhere. Install the project toolchain on the worker. The worktree starts without ignored directories such as `node_modules`. The worker creates it with `core.hooksPath` set to an empty folder for that one `git worktree add`, so no Git hook runs for it, `post-checkout` included, and no Git configuration changes. Hooks keep running for every other Git command in the worker checkout, and a hook that the job's own command triggers runs as usual. Git still applies the checkout's configured filters, such as Git LFS. Make any dependency preparation, and anything a `post-checkout` hook would have done, part of the named job, for example `["sh", "-c", "npm ci && npm test"]`. If `q` is available the worker uses it to queue the command.
+- Forge matches project and job name. It prefers the requested revision, then spreads jobs by occupied slot fraction and CPU load. Use `--pin ID` to wait for a particular worker. Full, reserved, low-disk or offline workers stop receiving jobs. A worker is offline after 45 seconds. A job whose worker stops renewing its 90-second lease becomes **lost**. Check it before resubmitting.
+- Omit `--wait` to get the job ID immediately. Without `--json`, `watch` and `--wait` stream output. With `--json` they print a single result and return the job's exit code on completion. Cancellations, lost jobs and timeouts return a nonzero code.
+- Every client request times out after 10 seconds. The CLI sends a submission once. If `run` fails with a network error, the hub may still have queued the job, so check Forge before running it again. The hub rejects a submission that contains an unknown key.
+- A worker repeats a claim that got no reply, or a 429 or 5xx, twice with the same request ID. If both fail, it keeps the ID and sends it again after its next heartbeat. The hub answers a repeated ID with the same job, or with nothing if that job was cancelled or ended in the meantime. A worker never starts one job ID twice. It sends output in numbered parts every 400 milliseconds, and the hub ignores a part it already has. It repeats the last part and the result up to four times, waiting 250 milliseconds and then twice as long each time. If the end of the log still does not arrive, the job's error says the output is incomplete.
+- A worker that gets no heartbeat through for 70 seconds stops its jobs.
+- The worker removes the worktree and any build products on completion. The hub retains up to 524,288 characters of output per job. It removes finished jobs older than 14 days when a worker finishes a job.
+- The fleet reply the dashboard polls carries every unfinished job and the 30 most recently finished. Forge loads older jobs from `GET /api/jobs` in pages of 30 when you choose **Show more jobs**. The request takes `section`, `project` and the `cursor` of the previous page.
 
-- Report tokens and install codes are 256-bit random values. The hub stores only their SHA-256.
-  The token appears once, in the install script, and lives on the machine in `report.token`
-  (mode 600).
-- People log in through Cloudflare Access, and the hub checks Access's token on every request
-  to its pages, so it stays closed to a request that reaches the server around Cloudflare. It
-  fetches the team's keys from `<team>/cdn-cgi/access/certs`, keeps them for an hour, and fetches
-  them again when a token names a key it does not know (at most every 30 seconds). Every form
-  carries a token bound to the person and their Access login.
-- `/api/report`, `/install/<code>` and `/healthz` need no login: the token or the code is the
-  credential. Access must let them through with a Bypass policy (see above), since aqt-rig cannot
-  log in to it.
-- The hub builds the config repo's `rig.ts` as aqt-rig does on a machine: in a child process with
-  its own JavaScript engine, where only the repo's files can be imported and nothing reads the
-  network or the environment. Its deploy key can only read the repo.
-- A report body may be up to 1 MiB. A report whose `machine.id` differs from its token's machine
-  is saved and shown as failing, since it means the token was copied to another machine.
+## Connect the data sources
 
-## Not yet
+Each section in [settings.example.json](settings.example.json) is optional. Paths are read on the service host. Docker mounts `./settings` at `/run/hub`. Restart the service after changing settings. Use a separate one-line token file for each integration.
 
-- Assigning profiles from the hub, which would commit `machines.yaml` to the config repo (see
-  [Profile assignment](../docs/spec.md) in the spec). Until then, edit `machines.yaml` by hand.
-- Notifications when a machine fails or goes silent.
+| Page | Source and behavior |
+| --- | --- |
+| Router | The hub checks CLIProxyAPI's `/v1/models` every 30 seconds. Set `panel` for a management link. The [optional observer](observer/README.md) adds call outcomes, streaming and request latency, cache reads and provider and model breakdowns. Catalog checks alone cannot tell whether inference succeeds. |
+| Tokens | Turnstash's `/api/stats` supplies 24-hour usage, projects, models, machine summaries, API estimates and subscription costs in their original currencies. `/api/stats/daily` supplies daily totals. Use an API token with the read scope from Turnstash Settings. Set `timeZone` to an IANA name for the daily chart. It defaults to UTC. |
+| Traces | The latest 50 Turnstash conversations supply project, branch, machines and usage. Opening a session requests `/api/conversations/:id/timeline` in pages of 50 events. The hub keeps timestamps, model changes, tool names, results and cost. It discards titles and never requests transcript bodies. Open the original session in Turnstash for its text. A Turnstash server without that endpoint still supplies Tokens and the session list. See [Session timelines](#session-timelines). |
+| Agents | A GitHub config repo supplies the comparison baseline and review branches. Grant the integration repository access to read and write contents and pull requests. The operator must explicitly approve the diff before the service creates a branch and PR. |
 
-## Code
+An observed call links to a recent Turnstash session only when the agent family and session UUID match. A match can appear on the next refresh after Turnstash syncs. Some clients omit this ID. Unmatched calls stay visible in Router. Router counts individual model executions, including retries. Tokens and Traces always use Turnstash for usage and costs, so the hub never adds those counts together.
 
-`cmd/aqt-rig-hub` starts it; `internal/hub` is the server. It reads reports with aqt-rig's own
-`internal/status` types, so a change to the report that breaks the hub fails its tests. The hub
-lives in the Itegro fork of aqt-rig, in its own folders, so that changes from upstream merge
-without conflicts.
+### Session timelines
+
+The hub asks Turnstash for one path per opened session, `/api/conversations/:id/timeline`, and never requests conversation detail, excerpts, commands or messages in its place. Its reply to the browser depends on what Turnstash answers.
+
+| Turnstash answers | Hub replies | Traces shows |
+| --- | --- | --- |
+| A page of events | 200 | The events, 50 per page. |
+| 404 or 405 | 404 | A notice that the timeline was not returned. The session may be gone, or this Turnstash version may lack event timelines. The session summary and the Turnstash link stay. The hub does not repeat the request. |
+| 409 on a later page | 409 | The session recorded new events, so the timeline starts again at page 1. |
+| 408, 429, 5xx, no reply within 8 seconds or an unexpected body | 502 | A notice to refresh or open the session in Turnstash. The hub repeats the request once after 408, 429, 5xx or a failed connection. |
+
+The hub also replies 404, without a request to Turnstash, for a session that is not in its latest list of 50. A Turnstash server that has the stats and conversation list endpoints but not the timeline endpoint therefore works for Tokens and for the session list in Traces, and every opened session shows the 404 notice.
+
+Agents edits existing regular files in the config repo. Supported paths include `common/agents/AGENTS.md`, `common/agents/skills/<name>/SKILL.md`, `common/agents/agent/*.md`, `modules/agents.ts`, `machines.yaml`, the four [optional fleet modules](rig/README.md) and the agent settings listed in [the GitHub adapter](src/server/github.ts). Drafts live in the tab. When the base revision changes, download your patch and review the new baseline before proposing the edit again.
+
+Merge through GitHub. While Agents is open, it refreshes the baseline and the last ten hub PRs every minute. A machine counts as **Applied** after a successful rig apply at the merge or a descendant. **Checked out** means only the checkout includes the revision. **Pending** means the observed revision is earlier or divergent. **Unknown** means there is no usable report or ancestry check. Use the inventory for file-level evidence. A profile can exclude a skill even when its machine has applied the merge.
+
+## Source layout
+
+| Path | Contents |
+| --- | --- |
+| `src/contract` | The Effect schemas for everything that crosses the network: heartbeats, jobs, fleet data, config changes, Router and Turnstash data. Client, server and web import their types from here. |
+| `src/domain` | Functions without I/O: machine rows, badges, job and slot counts, inventory comparison, call matching. The sample fleet is here too. |
+| `src/client` | The `rig-hub.cjs` CLI: worker loop, job runner, Git snapshot, readings. |
+| `src/server` | The Hono service, the SQLite store, job scheduling and the GitHub, Turnstash and CLIProxyAPI adapters. `trial.ts` and `pilot.ts` are the two local demos. |
+| `src/web` | The dashboard. `features/` has one folder per page group, `hub/` has the API client and shared state, `routes/` has the page shell, and `ui/` has shared components. |
+| `scripts/size.ts` | The size report for the four bundles. |
+| `test` | Node tests. They import the TypeScript sources directly, so a relative import of a value needs its `.ts` extension. |
+
+Client, server and web validate input with the Effect schemas in `src/contract`. Use Effect for new code that waits, retries, times out or holds something that must be released, such as a request, a child process or a timer. Keep calculations as plain functions in `src/domain`. The store uses the synchronous `node:sqlite` API, so its queries stay plain calls. In the dashboard, `hub/client.ts` runs each request as an Effect and pages read the results through TanStack Query.
+
+The dashboard uses TanStack Router with hash history. A page address looks like `/#/forge?project=aqt-rig`, and the older `#forge?project=aqt-rig` form still opens the same page. Hash links work when `dist/index.html` is opened from disk. TanStack Query polls the hub and caches the replies.
+
+Tailwind utilities carry the `tw:` prefix, as in `tw:flex`. Rules in the feature CSS files sit in a lower cascade layer, so a `tw:` utility on the same element wins.
+
+Vite inlines all scripts, styles and fonts into `dist/index.html`. The service serves that one file, and the sample works offline. The cost is that the browser downloads the whole dashboard on every visit, because the hub sends `Cache-Control: no-store` and there are no separate assets to cache. `bun run size` therefore fails when `index.html` exceeds 260 KiB gzipped. It runs as part of `bun run check`, after the build. CI runs that check. The Docker build skips it.

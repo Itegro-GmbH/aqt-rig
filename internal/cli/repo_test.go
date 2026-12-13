@@ -17,6 +17,7 @@ import (
 )
 
 func TestTheCurrentFolderWinsOverTheRememberedRepoAndSaysSo(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	other := t.TempDir()
 	f.write(other, "rig.yaml", "")
@@ -31,10 +32,6 @@ func TestTheCurrentFolderWinsOverTheRememberedRepoAndSaysSo(t *testing.T) {
 	if !json.Valid(f.out.Bytes()) || f.err.String() != note {
 		t.Errorf("status --json printed:\n%s\nstderr:\n%s", f.out.String(), f.err.String())
 	}
-	f.expect(0, "status", "--brief")
-	if strings.Contains(f.out.String(), "machine.yaml remembers") || f.err.String() != note {
-		t.Errorf("status --brief printed:\n%s\nstderr:\n%s", f.out.String(), f.err.String())
-	}
 
 	// The remembered profile elsewhere is for the remembered repo, so any other repo takes its default.
 	f.dir = t.TempDir()
@@ -44,6 +41,7 @@ func TestTheCurrentFolderWinsOverTheRememberedRepoAndSaysSo(t *testing.T) {
 }
 
 func TestWithoutARepoACommandSaysWhereItLookedAndHowToGoOn(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	want := "error    found no config repository: no rig.yaml in " + f.dir + " or a folder above it, and none in " + filepath.Join(f.home, ".dotfiles") + "\n" +
 		"         create one with aqt-rig new <dir>, or name one with --repo <dir>\n"
@@ -59,6 +57,7 @@ func TestWithoutARepoACommandSaysWhereItLookedAndHowToGoOn(t *testing.T) {
 }
 
 func TestNewAndInitWithAURLIgnoreTheCurrentFolder(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.dir = f.repo
 	dotfiles := filepath.Join(f.home, ".dotfiles")
@@ -77,6 +76,7 @@ func TestNewAndInitWithAURLIgnoreTheCurrentFolder(t *testing.T) {
 }
 
 func TestInitProfileWithoutANameListsTheProfiles(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	system, _ := config.CurrentOS()
 	f.dir = f.repo
@@ -109,7 +109,7 @@ func TestInitWithoutADefaultProfileAsksOnlyAtATerminal(t *testing.T) {
 	system, _ := config.CurrentOS()
 	other := map[config.OS]config.OS{config.Linux: config.Mac, config.Mac: config.Windows, config.Windows: config.Linux}[system]
 	f.setProfiles(map[string]rigtest.Profile{
-		"main": {OS: system, Use: []string{"base"}, Vars: map[string]any{"REGISTRY": "registry.example.test"}},
+		"main": {OS: system, Use: []string{"base"}},
 		"work": {OS: system, Use: []string{"base", "work"}},
 		"away": {OS: other, Use: []string{"base"}},
 	}, nil)
@@ -133,6 +133,7 @@ func TestInitWithoutADefaultProfileAsksOnlyAtATerminal(t *testing.T) {
 // A checkout init clones can be told from the remembered one only once it exists, and a machine
 // set up again from its URL keeps its profile.
 func TestInitWithAURLKeepsTheProfileRememberedForThatCheckout(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	remote := f.withRemote()
 	dotfiles := filepath.Join(f.home, ".dotfiles")
@@ -147,6 +148,7 @@ func TestInitWithAURLKeepsTheProfileRememberedForThatCheckout(t *testing.T) {
 }
 
 func TestAFolderFlagWithoutAFolderIsWrongUsageAndTouchesNothing(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.dir = f.repo
 	for _, c := range []struct {
@@ -185,6 +187,7 @@ func TestAFolderFlagWithoutAFolderIsWrongUsageAndTouchesNothing(t *testing.T) {
 }
 
 func TestAQTRigHomeNamesTheHomeUnlessTheHomeFlagDoes(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	sandbox, other := t.TempDir(), t.TempDir()
 	f.env["AQT_RIG_HOME"] = sandbox

@@ -55,27 +55,41 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f := &fixture{t: t, home: t.TempDir(), repo: t.TempDir(), dir: t.TempDir(), env: map[string]string{"PATH": os.Getenv("PATH"), "PATHEXT": os.Getenv("PATHEXT"), "USER": "tester"}, executable: binary}
-	gitconfig := filepath.Join(t.TempDir(), "gitconfig")
-	f.write(filepath.Dir(gitconfig), "gitconfig", "[user]\n name = t\n email = t@example.test\n[core]\n autocrlf = false\n[init]\n defaultBranch = main\n")
-	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	f.write(f.repo, "rig.yaml", "")
-	registry := map[string]any{"REGISTRY": "registry.example.test"}
 	f.config = rigtest.Config{
 		Profiles: map[string]rigtest.Profile{
-			"main": {OS: system, Use: []string{"base"}, Vars: registry},
-			"work": {OS: system, Use: []string{"base", "work"}, Vars: registry},
+			"main": {OS: system, Use: []string{"base"}},
+			"work": {OS: system, Use: []string{"base", "work"}},
 		},
 		Default: map[config.OS]string{system: "main"},
 		Modules: []rigtest.Module{
-			{Dir: "base", Generate: rigtest.Paths{{"~/.npmrc", "npmrc.template"}, {"~/.gitconfig", "gitconfig.template"}}},
+			{Dir: "base", Files: []rigtest.File{
+				{Target: "~/.npmrc", Text: []any{"registry=registry.example.test\n"}},
+				{Target: "~/.gitconfig", Text: []any{"[user]\n  name = ", rigtest.Fact("user"), "\n"}},
+			}},
 			{Dir: "work", Install: []rigtest.Step{{Name: "broken", Check: "false", Run: "exit 1"}}},
 		},
 	}
 	rigtest.Write(t, f.repo, f.config)
-	f.write(f.repo, "base/npmrc.template", "registry={{ REGISTRY }}\n")
-	f.write(f.repo, "base/gitconfig.template", "[user]\n  name = {{ user }}\n")
 	return f
+}
+
+// npmrcWithToken is ~/.npmrc holding the secret NPM_AUTH_TOKEN.
+var npmrcWithToken = rigtest.File{Target: "~/.npmrc", Text: []any{"token=", rigtest.Env("NPM_AUTH_TOKEN"), "\n"}}
+
+// setFile replaces the file of the same target in module base, or adds it, and writes the
+// config again.
+func (f *fixture) setFile(file rigtest.File) {
+	f.t.Helper()
+	base := f.config.Modules[slices.IndexFunc(f.config.Modules, func(m rigtest.Module) bool { return m.Dir == "base" })]
+	files := slices.Clone(base.Files)
+	if at := slices.IndexFunc(files, func(old rigtest.File) bool { return old.Target == file.Target }); at >= 0 {
+		files[at] = file
+	} else {
+		files = append(files, file)
+	}
+	base.Files = files
+	f.setModule(base)
 }
 
 // setModule replaces the module of the same folder, or adds it, and writes the config again.
@@ -146,6 +160,7 @@ func (f *fixture) run(args ...string) int {
 }
 
 func TestExitCodes(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	tests := []struct {
 		args []string
@@ -182,6 +197,7 @@ func TestExitCodes(t *testing.T) {
 }
 
 func TestTheRepoComesFromTheEnvironmentAndTheProfileFromMachineYAML(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.env["AQT_RIG_REPO"] = f.repo
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: work\n")
@@ -211,43 +227,115 @@ func needVarlock(t *testing.T) {
 }
 
 func TestDiffOfAFileWithASensitiveValueShowsNothingOfIt(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	needVarlock(t)
 	f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\n")
 	f.write(f.repo, ".env.local", "NPM_AUTH_TOKEN=s3cr3t-value\n")
-	f.write(f.repo, "base/npmrc.template", "token={{ NPM_AUTH_TOKEN }}\n")
+	f.setFile(npmrcWithToken)
 	f.write(f.home, ".npmrc", "token=an-old-value\n")
-	f.write(f.home, ".gitconfig", "[user]\n  name = someone else\n")
+	f.write(f.home, ".gitconfig", "[http]\n  extraHeader = local-only\n")
 	f.run("--repo", f.repo, "diff")
 	output := f.out.String()
 	if strings.Contains(output, "s3cr3t-value") || strings.Contains(output, "an-old-value") {
 		t.Errorf("the diff showed a secret:\n%s", output)
 	}
-	if !strings.Contains(output, "npmrc differs from its template; it holds sensitive values, so the diff is hidden") {
+	if !strings.Contains(output, "npmrc differs from what the profile wants. It holds sensitive values, so the diff is hidden") {
 		t.Errorf("output:\n%s", output)
 	}
-	if !strings.Contains(output, "-  name = someone else") || !strings.Contains(output, "+  name = tester") {
-		t.Errorf("a file without secrets showed no diff:\n%s", output)
+	if strings.Contains(output, "local-only") || !strings.Contains(output, "--show-content") {
+		t.Errorf("a git config may hold credentials added by a tool:\n%s", output)
+	}
+	if out := f.expect(0, "--repo", f.repo, "diff", "--show-content", "~/.npmrc"); strings.Contains(out, "an-old-value") || !strings.Contains(out, "diff is hidden") {
+		t.Errorf("--show-content bypassed the sensitivity mark:\n%s", out)
+	}
+}
+
+// A file written key by key shows, leaf by leaf, what apply would write and what it keeps, never a
+// sensitive value, and nothing of the keys the profile does not set.
+func TestDiffShowsAFileWrittenKeyByKeyLeafByLeaf(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	needVarlock(t)
+	f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\n")
+	f.write(f.repo, ".env.local", "NPM_AUTH_TOKEN=s3cr3t-value\n")
+	f.setFile(rigtest.File{Target: "~/.app.json", JSON: map[string]any{
+		"registry": "https://r.example/", "color": "always", "token": rigtest.Env("NPM_AUTH_TOKEN"),
+	}})
+	f.write(f.home, ".app.json", `{"color": "never", "token": "an-old-value", "fund": false}`+"\n")
+	if code := f.run("--repo", f.repo, "diff", "~/.app.json", "--exit-code"); code != 3 {
+		t.Errorf("exit %d, want 3", code)
+	}
+	output := f.out.String()
+	for _, want := range []string{
+		`registry: the profile wants "https://r.example/", the file holds nothing; apply writes it`,
+		`color: the profile wants "always", the file holds "never"; kept, the file holds its own value`,
+		`token: the profile wants a value not shown, the file holds a value not shown; kept`,
+		"apply --overwrite '~/.app.json' takes the profile's value for the kept leaves",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("no %q in:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "s3cr3t-value") || strings.Contains(output, "an-old-value") || strings.Contains(output, "fund") {
+		t.Errorf("the diff showed a secret or a key the profile does not set:\n%s", output)
+	}
+	f.run("--repo", f.repo, "apply")
+	if f.run("--repo", f.repo, "status"); !strings.Contains(f.out.String(), "~/.app.json (differs)") {
+		t.Errorf("status does not count a file with kept leaves as one that differs:\n%s", f.out.String())
 	}
 }
 
 func TestNoQuestionWithoutATerminal(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
-	f.write(f.repo, "base/npmrc.template", "token={{ NPM_AUTH_TOKEN }}\n")
-	if code := f.run("--repo", f.repo, "apply", "--dry-run"); code != 0 || !strings.Contains(f.out.String(), "npmrc: waits for NPM_AUTH_TOKEN") {
+	f.setFile(npmrcWithToken)
+	if code := f.run("--repo", f.repo, "apply", "--dry-run"); code != 0 || !strings.Contains(f.out.String(), "~/.npmrc: waits for NPM_AUTH_TOKEN") {
 		t.Errorf("dry run: exit %d:\n%s", code, f.out.String())
 	}
-	if code := f.run("--repo", f.repo, "apply"); code != 0 || !strings.Contains(f.out.String(), "except what waits for values: npmrc") {
+	if code := f.run("--repo", f.repo, "apply"); code != 0 || !strings.Contains(f.out.String(), "except what waits for values: ~/.npmrc") {
 		t.Errorf("exit %d:\n%s", code, f.out.String())
 	}
 }
 
-func TestSecretSetReadsStdinOnlyWhenAsked(t *testing.T) {
-	f := setup(t)
+func TestMatchAppliesOnlyTheModuleForThisMachinesValue(t *testing.T) {
+	t.Parallel()
 	needVarlock(t)
-	f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\n")
-	if code := f.run("--repo", f.repo, "secret", "set", "NPM_AUTH_TOKEN"); code != 1 || !strings.Contains(f.err.String(), "--stdin") {
-		t.Errorf("without a terminal or --stdin: exit %d\n%s", code, f.err.String())
+	f := setup(t)
+	f.write(f.repo, ".env.schema", "# @sensitive=false @type=enum(light, dark)\nTHEME=light\n# @optional @sensitive=false\nMODE=\n")
+	f.write(f.repo, "base/rig.ts", `import { env, type Machine } from "aqt-rig";
+export function base(m: Machine) {
+  m.match(env.THEME, {
+    light: (m) => m.text("~/.theme", "day"),
+    dark: (m) => m.text("~/.theme", "night"),
+  });
+  m.match(env.MODE.or(""), { "": (m) => m.text("~/.mode", "default") });
+}
+`)
+	for _, theme := range []struct{ value, want string }{{"dark", "night"}, {"light", "day"}} {
+		f.write(f.repo, ".env.local", "THEME="+theme.value+"\n")
+		f.expect(0, "--repo", f.repo, "apply")
+		if got := mustRead(t, filepath.Join(f.home, ".theme")); got != theme.want {
+			t.Errorf("THEME=%s gave %q, want %q", theme.value, got, theme.want)
+		}
+	}
+	if got := mustRead(t, filepath.Join(f.home, ".mode")); got != "default" {
+		t.Errorf("unset MODE gave %q, want default", got)
+	}
+}
+
+func TestADryRunNamesTheScriptAndTheInstallerAStepWouldRun(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write(f.repo, "base/install.sh", "exit 0\n")
+	f.write(f.repo, "base/rig.ts", "import { installer, onPath, script, type Machine } from \"aqt-rig\";\n\nexport function base(m: Machine) {\n"+
+		"  m.step(\"local\", { env: { WHO: m.user }, check: onPath(\"no-such-tool-u4\"), run: script(\"base/install.sh\") });\n"+
+		"  m.step(\"remote\", { check: onPath(\"no-such-tool-u4\"), run: installer(\"https://example.com/install.sh\") });\n}\n")
+	out := f.expect(0, "--repo", f.repo, "apply", "--dry-run")
+	for _, want := range []string{"  script(base/install.sh)\n", "  with WHO in its environment", "  installer(https://example.com/install.sh)\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
 	}
 }
 
@@ -267,6 +355,7 @@ func failingVarlock(t *testing.T, dir, stdout, stderr string) {
 }
 
 func TestAVarlockWithoutJSONSaysWhyOnlyWhenItNeverRan(t *testing.T) {
+	t.Parallel()
 	const secret = "npm_sentinel_value"
 	tests := []struct {
 		name, stdout, stderr, want string
@@ -277,56 +366,61 @@ func TestAVarlockWithoutJSONSaysWhyOnlyWhenItNeverRan(t *testing.T) {
 		},
 		{
 			"no output", "", "Invalid item NPM_AUTH_TOKEN: " + secret + "\n",
-			"varlock could not load .env.schema (exit status 1); run varlock load in the repo to see why",
+			"varlock could not load .env.schema (exit status 1); run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 		{
 			"broken JSON", `{"config": {"NPM_AUTH_TOKEN": "` + secret, "\n  └ " + secret + "\n",
-			"varlock could not load .env.schema (exit status 1); run varlock load in the repo to see why",
+			"varlock could not load .env.schema (exit status 1); run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := setup(t)
 			bin := t.TempDir()
 			failingVarlock(t, bin, test.stdout, test.stderr)
 			f.env["PATH"] = bin
 			f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\n")
-			f.write(f.repo, "base/npmrc.template", "token={{ NPM_AUTH_TOKEN }}\n")
-			for _, args := range [][]string{{"apply"}, {"secret", "check"}} {
-				f.run(append([]string{"--repo", f.repo}, args...)...)
-				output := f.out.String() + f.err.String()
-				if !strings.Contains(output, test.want) || strings.Contains(output, secret) || strings.Contains(output, "Version: 2026") {
-					t.Errorf("aqt-rig %s:\n%s", strings.Join(args, " "), output)
-				}
+			f.setFile(npmrcWithToken)
+			f.run("--repo", f.repo, "apply")
+			output := f.out.String() + f.err.String()
+			if !strings.Contains(output, test.want) || strings.Contains(output, secret) || strings.Contains(output, "Version: 2026") {
+				t.Errorf("aqt-rig apply:\n%s", output)
 			}
 		})
 	}
 }
 
 func TestAVarlockRootErrorNamesOnlyTheFileItIsAbout(t *testing.T) {
+	t.Parallel()
 	const secret = "npm_sentinel_value"
 	tests := []struct {
 		name, root, file, want string
 	}{
 		{
 			"a .env.local that does not parse", `.env.local: Parse error: Expected \"#\" but \"` + secret + `\" found.`, ".env.local",
-			"varlock could not read .env.local; run varlock load in the repo to see why",
+			"varlock could not read .env.local; run varlock load in the repo with RIG_PROFILE=main to see why",
+		},
+		{
+			"a profile's file that does not parse", `.env.main: Parse error: Expected \"#\" but \"` + secret + `\" found.`, ".env.main",
+			"varlock could not read .env.main; run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 		{
 			"a loader that fails", `Loader failed: ` + secret, ".env.schema",
-			"varlock could not load .env.schema; run varlock load in the repo to see why",
+			"varlock could not load .env.schema; run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 		{
 			"a Windows path", `C:\\repo\\.env.local: ` + secret, ".env.schema",
-			"varlock could not load .env.schema; run varlock load in the repo to see why",
+			"varlock could not load .env.schema; run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 		{
 			"a label that is another repo file", `rig.yaml: ` + secret, ".env.schema",
-			"varlock could not load .env.schema; run varlock load in the repo to see why",
+			"varlock could not load .env.schema; run varlock load in the repo with RIG_PROFILE=main to see why",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := setup(t)
 			bin := t.TempDir()
 			failingVarlock(t, bin, `{"config": {"NPM_AUTH_TOKEN": {"isSensitive": true}}, "errors": {"root": ["`+test.root+`"]}}`, secret+"\n")
@@ -334,7 +428,7 @@ func TestAVarlockRootErrorNamesOnlyTheFileItIsAbout(t *testing.T) {
 			f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\n")
 			f.write(f.repo, ".env.local", "NPM_AUTH_TOKEN=\"\""+secret+"\"\"\n")
 			f.write(f.repo, "C", "")
-			f.write(f.repo, "base/npmrc.template", "token={{ NPM_AUTH_TOKEN }}\n")
+			f.setFile(npmrcWithToken)
 			for args, want := range map[string]string{"apply": test.want, "validate": test.file + ": " + test.want} {
 				f.run("--repo", f.repo, args)
 				output := f.out.String() + f.err.String()
@@ -346,33 +440,20 @@ func TestAVarlockRootErrorNamesOnlyTheFileItIsAbout(t *testing.T) {
 	}
 }
 
-func TestSecretCheckShowsVarlocksMessageOnlyForAPublicName(t *testing.T) {
-	const secret = "npm_sentinel_value"
-	f := setup(t)
-	bin := t.TempDir()
-	failingVarlock(t, bin, `{"config": {"NPM_AUTH_TOKEN": {"isSensitive": true}, "OTHER": {}, "PORT": {"isSensitive": false}},
-"errors": {"configItems": {"NPM_AUTH_TOKEN": "must not be `+secret+`", "OTHER": "must not be `+secret+`", "PORT": "Value must be a valid port number"}}}`, "")
-	f.env["PATH"] = bin
-	f.write(f.repo, ".env.schema", "NPM_AUTH_TOKEN=\nOTHER=\nPORT=\n")
-	code := f.run("--repo", f.repo, "secret", "check")
-	output := f.out.String() + f.err.String()
-	if code == 0 || strings.Contains(output, secret) || !strings.Contains(output, "NPM_AUTH_TOKEN: breaks its rule") ||
-		!strings.Contains(output, "OTHER: breaks its rule") || !strings.Contains(output, "PORT: Value must be a valid port number") {
-		t.Errorf("exit %d:\n%s", code, output)
-	}
-}
-
-// A target inside a folder link, written as an absolute path that the config check does not
-// compare with ~, is made neither as a link nor as a file inside the repo.
+// A target inside a folder link into the repo that someone made by hand, which the config check
+// does not know of, is made neither as a link nor as a file inside the repo.
 func TestNothingIsMadeInTheRepoThroughAFolderLink(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.write(f.repo, "base/nvim/init.lua", "init\n")
 	f.write(f.repo, "base/other.lua", "other\n")
-	home := filepath.ToSlash(f.home)
+	if err := os.Symlink(filepath.Join(f.repo, "base", "nvim"), filepath.Join(f.home, "nvim")); err != nil {
+		t.Skipf("this machine cannot make links: %v", err)
+	}
 	f.setModule(rigtest.Module{
-		Dir:      "base",
-		Link:     rigtest.Paths{{"~/nvim", "nvim"}, {home + "/nvim/local.lua", "other.lua"}},
-		Generate: rigtest.Paths{{home + "/nvim/gen.conf", "npmrc.template"}},
+		Dir:   "base",
+		Link:  rigtest.Paths{{"~/nvim/local.lua", "other.lua"}},
+		Files: []rigtest.File{{Target: "~/nvim/gen.conf", Text: []any{"gen\n"}}},
 	})
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\n")
 
@@ -392,20 +473,144 @@ func TestNothingIsMadeInTheRepoThroughAFolderLink(t *testing.T) {
 	}
 }
 
-// A target that is the repo or a folder above it is skipped up front, never offered for
-// replacing, since a yes would move the repo aside.
+// A target that is the repo or a folder above it is never offered for replacing, since a yes
+// would move the repo aside: rig.ts refuses a target that is not under ~/, and apply stops.
 func TestATargetThatHoldsTheRepoIsNeverOfferedForReplacing(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.write(f.repo, "base/other.lua", "other\n")
 	f.setModule(rigtest.Module{
-		Dir:      "base",
-		Link:     rigtest.Paths{{filepath.ToSlash(f.repo), "other.lua"}},
-		Generate: rigtest.Paths{{filepath.ToSlash(filepath.Dir(f.repo)), "npmrc.template"}},
+		Dir:   "base",
+		Link:  rigtest.Paths{{filepath.ToSlash(f.repo), "other.lua"}},
+		Files: []rigtest.File{{Target: filepath.ToSlash(filepath.Dir(f.repo)), Text: []any{"gen\n"}}},
 	})
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\n")
 
-	out := f.expect(1, "apply", "--dry-run")
-	if strings.Count(out, "it is in the repo or holds it, so aqt-rig skips it") != 2 || strings.Contains(out, "in the way") {
+	out := f.expect(1, "apply", "--dry-run") + f.err.String()
+	if !strings.Contains(out, "does not build") || !strings.Contains(out, "takes a path under ~/") || strings.Contains(out, "in the way") {
 		t.Errorf("a dry run with targets that hold the repo:\n%s", out)
+	}
+}
+
+// A file that keeps a value of its own does not match the checkout, and the last line of apply
+// says so.
+func TestApplyEndsByNamingTheFilesThatKeepValuesOfTheirOwn(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.setFile(rigtest.File{Target: "~/.npmrc", Format: "ini", JSON: map[string]any{"color": "always"}})
+	f.write(f.home, ".npmrc", "color=never\n")
+	if code := f.run("--repo", f.repo, "apply"); code != 0 || !strings.Contains(f.out.String(), "this machine matches the checkout, except 1 file that keeps values of its own: ~/.npmrc") {
+		t.Errorf("exit %d:\n%s", code, f.out.String())
+	}
+}
+
+func TestDiffOfAnNpmrcRequiresOptingInEvenWithoutASchema(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.setFile(rigtest.File{Target: "~/.npmrc", Format: "ini", JSON: map[string]any{"fund": false}})
+	f.write(f.home, ".npmrc", "fund=true\n//example.test/:_authToken=local-only\n")
+	if out := f.expect(3, "--repo", f.repo, "diff", "~/.npmrc", "--exit-code", "--json"); strings.Contains(out, "local-only") || !strings.Contains(out, `"hidden": true`) {
+		t.Errorf("diff of npm credentials:\n%s", out)
+	}
+	f.expect(2, "--repo", f.repo, "diff", "--show-content")
+	f.expect(0, "--repo", f.repo, "diff", "--show-content", filepath.Join(f.home, ".npmrc"))
+	if out := f.out.String(); !strings.Contains(out, "-fund=true") || !strings.Contains(out, "+fund=false") {
+		t.Errorf("no text diff in:\n%s", out)
+	}
+}
+
+// Something left in the way keeps the machine from matching the checkout, so the last line of
+// apply names it.
+func TestApplyDoesNotSayTheMachineMatchesWhileSomethingIsInTheWay(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write(f.repo, "base/toolrc", "tool\n")
+	f.setModule(rigtest.Module{Dir: "base", Link: rigtest.Paths{{"~/.toolrc", "toolrc"}}})
+	f.write(f.home, ".toolrc", "mine\n")
+	if out := f.expect(0, "--repo", f.repo, "apply"); !strings.HasSuffix(out, "done     this machine matches the checkout, except what is in the way: ~/.toolrc\n") {
+		t.Errorf("apply with a file in the way:\n%s", out)
+	}
+}
+
+func TestDryRunWithMissingValuesPrintsTheValuesBlockOnce(t *testing.T) {
+	t.Parallel()
+	for _, terminal := range []bool{false, true} {
+		f := setup(t)
+		f.terminal = terminal
+		bin := t.TempDir()
+		fakeVarlock(t, bin, 1, `{"config":{"GIT_EMAIL":{"isSensitive":false},"NPM_AUTH_TOKEN":{"isSensitive":true}},"errors":{"configItems":{"GIT_EMAIL":"Value is required but is currently empty","NPM_AUTH_TOKEN":"Value is required but is currently empty"}}}`)
+		f.env["PATH"] = bin
+		f.write(f.repo, ".env.schema", "# @required @sensitive=false\nGIT_EMAIL=\nNPM_AUTH_TOKEN=\n")
+		f.setFile(rigtest.File{Target: "~/.gitconfig", Text: []any{"email=", rigtest.Env("GIT_EMAIL"), "\n"}})
+		f.setFile(npmrcWithToken)
+		out := f.expect(0, "--repo", f.repo, "apply", "--dry-run")
+		if n := strings.Count(out, "profile  "); n != 1 {
+			t.Errorf("terminal=%v: profile printed %d times:\n%s", terminal, n, out)
+		}
+		for _, line := range []string{"values   GIT_EMAIL is required and has no value", "values   NPM_AUTH_TOKEN is required and has no value"} {
+			if n := strings.Count(out, line); n != 1 {
+				t.Errorf("terminal=%v: %q printed %d times:\n%s", terminal, line, n, out)
+			}
+		}
+	}
+}
+
+func TestUsageErrorsPrintUsageWithExampleAndSuggestClosestCommand(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	tests := []struct {
+		args []string
+		want []string
+		drop []string
+	}{
+		{
+			[]string{"aply"},
+			[]string{`error    unknown command "aply" for "aqt-rig"; did you mean apply?`, "usage    aqt-rig <command> [flags], for example: aqt-rig status"},
+			nil,
+		},
+		{
+			[]string{"nope"},
+			[]string{`error    unknown command "nope" for "aqt-rig"`, "usage    aqt-rig <command> [flags], for example: aqt-rig status"},
+			[]string{"did you mean"},
+		},
+		{
+			[]string{""},
+			[]string{`error    unknown command "" for "aqt-rig"`},
+			[]string{"did you mean"},
+		},
+		{
+			[]string{"module", "outdtaed", "--json"},
+			[]string{`error    unknown command "outdtaed" for "aqt-rig module"; did you mean outdated?`},
+			nil,
+		},
+		{
+			[]string{"why"},
+			[]string{"error    accepts 1 arg(s), received 0", "usage    aqt-rig why <path> [flags], for example: aqt-rig why ~/.gitconfig"},
+			nil,
+		},
+		{
+			[]string{"timer"},
+			[]string{"error    accepts 1 arg(s), received 0", "usage    aqt-rig timer on|off [flags], for example: aqt-rig timer on"},
+			nil,
+		},
+		{
+			[]string{"timer", "maybe"},
+			[]string{`error    invalid argument "maybe" for "aqt-rig timer"`, "usage    aqt-rig timer on|off [flags], for example: aqt-rig timer on"},
+			nil,
+		},
+	}
+	for _, tc := range tests {
+		f.expect(2, tc.args...)
+		stderr := f.err.String()
+		for _, w := range tc.want {
+			if !strings.Contains(stderr, w) {
+				t.Errorf("aqt-rig %s: stderr missing %q:\n%s", strings.Join(tc.args, " "), w, stderr)
+			}
+		}
+		for _, d := range tc.drop {
+			if strings.Contains(stderr, d) {
+				t.Errorf("aqt-rig %s: stderr unexpectedly contained %q:\n%s", strings.Join(tc.args, " "), d, stderr)
+			}
+		}
 	}
 }

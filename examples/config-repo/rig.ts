@@ -1,18 +1,13 @@
-import { rig } from "./$rig.ts";
-import { base } from "./base/rig.ts";
+import { profile, rig } from "aqt-rig";
+import { base } from "./modules/base.ts";
+import { codingAgents } from "./modules/agents.ts";
 
-// Each profile picks an OS and the modules it applies, in order.
 export default rig({
   profiles: {
-    lin: { os: "linux", use: [base] },
-    mac: { os: "mac", use: [base] },
-    win: { os: "windows", use: [base] },
+    lin: profile("linux", base, codingAgents),
+    mac: profile("mac", base, codingAgents),
+    win: profile("windows", (m) => base(m, { bashTimeoutMs: 600_000 }), codingAgents),
   },
   // The profile a machine uses until aqt-rig init --profile picks another.
   default: { linux: "lin", mac: "mac", windows: "win" },
-  // Each agent gets a link per skill in common/agents/skills, in ~/.<agent>/skills unless dir
-  // says otherwise. exclude leaves skills out by pattern; requires names a command a skill needs.
-  skills: {
-    agents: { claude: {}, agents: {} },
-  },
 });
