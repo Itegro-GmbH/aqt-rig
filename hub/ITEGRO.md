@@ -27,3 +27,22 @@ on port 8080. Argus listens on loopback in the same network namespace.
 If a check fails, pause the timers. Restore the previous Compose configuration,
 image and volume together. Restore matching CLI, checkout and enrollment backups
 on each migrated machine before resuming the old timers.
+
+## Connect CLIProxy
+
+CLIProxy runs on another server behind its own Access application, which
+accepts a service token for the model API. Argus reads the model list through
+that application and receives call measurements from the observer plugin.
+
+1. Deploy CLIProxy from `ghcr.io/itegro-gmbh/cliproxy-argus`. It is the official
+   8.1.23 image with the observer at `/CLIProxyAPI/plugins/rig-hub.so`. Enable
+   `plugins` with the `rig-hub` entry. Set `RIG_HUB_URL` to the Argus origin and
+   `RIG_HUB_OBSERVER_TOKEN_FILE` to a private file holding the observer token.
+2. Give Argus its own CLIProxy API key and its own Access service token, allowed
+   by a separate policy on the CLIProxy application. Set `router.keyFile`,
+   `router.observerTokenFile` and `router.access` with `clientIdFile` and
+   `clientSecretFile` in `HUB_SETTINGS`. `turnstash.access` works the same way.
+3. Exempt only `POST /api/router/observe` on the Argus hostname from browser
+   login, like the report route. The proxy forwards it with its bearer token, and
+   Argus accepts only the observer token there.
+4. Open **Router**. Check the model list, the observer heartbeat and a recent call.

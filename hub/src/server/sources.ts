@@ -31,6 +31,8 @@ const endpoint = Schema.String.check(
   }),
 );
 const file = Schema.String.check(Schema.isMinLength(1));
+// A Cloudflare Access service token for a service that sits behind Access. Both halves are files, read per request.
+const access = Schema.optional(strict(Schema.Struct({ clientIdFile: file, clientSecretFile: file })));
 const timeZone = Schema.String.check(
   Schema.isPattern(/^[A-Za-z][A-Za-z0-9_+/-]*$/),
   Schema.makeFilter((value) => {
@@ -57,10 +59,11 @@ export const settings = strict(
         keyFile: Schema.optional(Schema.String),
         panel: Schema.optional(endpoint),
         observerTokenFile: Schema.optional(file),
+        access,
       }),
     ),
     turnstash: Schema.optional(
-      Schema.Struct({ url: endpoint, tokenFile: file, timeZone: Schema.optional(timeZone) }),
+      Schema.Struct({ url: endpoint, tokenFile: file, timeZone: Schema.optional(timeZone), access }),
     ),
   }),
 );
@@ -132,11 +135,18 @@ export function sources(store: Store, { router, turnstash }: Settings) {
     provider({
       base: router.url.replace(/\/+$/, "").replace(/\/v1$/, ""),
       tokenFile: router.keyFile,
+      access: router.access,
       timeout: "8 seconds",
     });
   const archive =
     turnstash &&
-    provider({ base: turnstash.url, tokenFile: turnstash.tokenFile, timeout: "8 seconds", retryReads: true });
+    provider({
+      base: turnstash.url,
+      tokenFile: turnstash.tokenFile,
+      access: turnstash.access,
+      timeout: "8 seconds",
+      retryReads: true,
+    });
 
   const time = (at: number, elapsed: number) =>
     Effect.try({

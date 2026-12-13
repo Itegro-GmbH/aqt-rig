@@ -60,3 +60,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /acces
 FROM hub AS itegro
 COPY --from=access-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=access-build /access /app/access
+
+# Itegro's CLIProxy: the official 8.1.23 image, unchanged, plus the Argus observer plugin. The official image exists for amd64 only.
+FROM eceasy/cli-proxy-api:v8.1.23@sha256:e62a131cd2921c90d8fee43d75a7100ae3256446fe1ab38b54e0591159fe0cff AS cliproxy
+COPY --from=observer /rig-hub.so /CLIProxyAPI/plugins/rig-hub.so

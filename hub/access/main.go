@@ -45,7 +45,8 @@ func gateway(verifier *accessVerifier, target *url.URL) http.Handler {
 		switch {
 		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/healthz":
 			r.Header.Del("Authorization")
-		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/api/report":
+		// Rig reports and the CLIProxy observer bring their own bearer token, which Argus checks.
+		case r.Method == http.MethodPost && (r.URL.EscapedPath() == "/api/report" || r.URL.EscapedPath() == "/api/router/observe"):
 		default:
 			if err := verifier.verify(r.Context(), r.Header.Get(accessHeader)); err != nil {
 				http.Error(w, "Cloudflare Access required", http.StatusForbidden)
