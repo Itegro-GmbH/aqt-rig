@@ -76,8 +76,8 @@ func TestGateway(t *testing.T) {
 		if r.Header.Get(accessHeader) != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Rig-Hub-Proxy") != "" || r.Host == "public.example" {
 			t.Error("unexpected forwarding of operator headers")
 		}
-		if (r.Header.Get("Authorization") != "") != (r.URL.Path == "/api/report") {
-			t.Error("only reports carry authorization")
+		if (r.Header.Get("Authorization") != "") != (r.URL.Path == "/api/report" || r.URL.Path == "/api/router/observe") {
+			t.Error("only reports and router measurements carry authorization")
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -94,6 +94,9 @@ func TestGateway(t *testing.T) {
 		{"GET", "/healthz", "", 204},
 		{"POST", "/api/report", "", 204},
 		{"GET", "/api/report", "", 403},
+		{"POST", "/api/router/observe", "", 204},
+		{"GET", "/api/router/observe", "", 403},
+		{"POST", "/api/router/observe/", "", 403},
 		{"GET", "/api/fleet", "", 403},
 		{"GET", "/api/fleet", a.token(t, time.Now(), map[string]any{"aud": "other"}), 403},
 		{"GET", "/api/fleet", a.token(t, time.Now(), nil), 204},
