@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -24,6 +25,27 @@ func TestTheRealRunnerTellsAMissingProgramFromAFailedOne(t *testing.T) {
 	}
 	if out, err := run(context.Background(), "git", "--version"); err != nil || len(out) == 0 {
 		t.Errorf("git --version: %q, %v", out, err)
+	}
+}
+
+// A program that is still open for writing, as one just written is while another goroutine forks,
+// starts once it is closed.
+func TestTheRealRunnerStartsAProgramOnceNothingHoldsItOpenForWriting(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux refuses to start a program that is open for writing")
+	}
+	program := filepath.Join(t.TempDir(), "program")
+	file, err := os.OpenFile(program, os.O_CREATE|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("#!/bin/sh\necho started\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(30*time.Millisecond, func() { _ = file.Close() })
+	out, err := command.Real(t.TempDir(), os.Getenv, os.Environ())(context.Background(), program)
+	if err != nil || string(out) != "started\n" {
+		t.Errorf("got %q, %v", out, err)
 	}
 }
 
@@ -77,5 +99,41 @@ func TestADeadlineThatEndsAChildIsTheErrorEvenWhenItsProgramFailed(t *testing.T)
 	defer cancel()
 	if _, err := run(ctx, bash(t), "-c", "sleep 3 & exit 7"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a failed program whose child held its output past the deadline: %v", err)
+	}
+}
+
+func TestFindPassesOverARelativeFolder(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	name := "aqt-rig-test-tool"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	for _, folder := range []string{"bin", "first"} {
+		if err := os.MkdirAll(filepath.Join(dir, folder), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", name), nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pathext := func(name string) string {
+		if name == "PATHEXT" {
+			return ".EXE"
+		}
+		return ""
+	}
+	if got, ok := command.Find("aqt-rig-test-tool", "bin", pathext); ok {
+		t.Errorf("Find through a relative folder = %q; want nothing", got)
+	}
+	// A file nothing can run, without an extension on Windows and without the executable bit
+	// elsewhere, in an earlier folder.
+	if err := os.WriteFile(filepath.Join(dir, "first", "aqt-rig-test-tool"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noPathext := func(string) string { return "" }
+	path := filepath.Join(dir, "first") + string(os.PathListSeparator) + filepath.Join(dir, "bin")
+	if got, ok := command.Find("aqt-rig-test-tool", path, noPathext); !ok || got != filepath.Join(dir, "bin", name) {
+		t.Errorf("without PATHEXT, Find = %q, %v; want the program in bin", got, ok)
 	}
 }

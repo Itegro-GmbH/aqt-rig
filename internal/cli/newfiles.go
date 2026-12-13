@@ -16,11 +16,13 @@ import (
 	"github.com/Aquitano/aqt-rig/internal/names"
 	"github.com/Aquitano/aqt-rig/internal/rigts"
 	"github.com/Aquitano/aqt-rig/internal/secrets"
+	"github.com/Aquitano/aqt-rig/internal/skills"
 )
 
 // writeExample builds the example repository in a new folder next to dir and moves it into
 // place, so a failure removes only what it built. dir must be missing or an empty folder. The repo
-// gets its lock file, built with rt, so it validates and applies at once.
+// gets .rig/aqt-rig.ts, and its rig.ts runs once with rt, so a repo that does not build is never
+// moved into place.
 func writeExample(ctx context.Context, dir string, o newOptions, rt rigts.Runtime) (branch string, err error) {
 	empty, err := emptyFolder(dir)
 	if err != nil {
@@ -64,9 +66,18 @@ func writeExample(ctx context.Context, dir string, o newOptions, rt rigts.Runtim
 
 // The parts of the examples that the options replace, as the examples write them.
 const (
-	sopsHeader    = "# @setValuesBulk(exec(\"sops -d --output-type json secrets.sops.json || echo {}\"), format=json)\n# ---\n"
-	defaultAgents = "    agents: { claude: {}, agents: {} },\n"
-	workflowFile  = ".github/workflows/aqt-rig.yml"
+	defaultCoding = "for: { claude: {}, codex: {} }"
+	codingModule  = "modules/agents.ts"
+	// The example holds values; without them, the one module that reads one reads none.
+	baseModule   = "modules/base.ts"
+	valuesImport = `import { env, onPath, shell, type Machine } from "aqt-rig";`
+	noneImport   = `import { onPath, shell, type Machine } from "aqt-rig";`
+	valueRead    = `{ name: m.user, email: env.GIT_EMAIL }`
+	noValueRead  = `{ name: m.user }`
+	workflowFile = ".github/workflows/aqt-rig.yml"
+	// exampleCopiedFrom is the release the example's lib/modules.json says its copy came from, which
+	// a release's new replaces with itself, as its add would write it.
+	exampleCopiedFrom = `"version": "dev"`
 )
 
 // adjust writes the options into the example the build folder holds.
@@ -76,21 +87,24 @@ func (o newOptions) adjust(build string) error {
 			return err
 		}
 	}
-	if err := replaceIn(filepath.Join(build, config.EntryFile), defaultAgents, agentsTS(o.agentDirs())); err != nil {
+	if err := replaceIn(filepath.Join(build, filepath.FromSlash(codingModule)), defaultCoding, o.agentsForField()); err != nil {
 		return err
 	}
-	switch o.secrets {
-	case secretsSOPS:
-	case secretsOnePassword:
-		provider, err := secrets.OnePasswordReference(o.onePasswordRef)
-		if err != nil {
+	if !o.values {
+		if err := withoutValues(build); err != nil {
 			return err
 		}
-		if err := replaceIn(filepath.Join(build, secrets.Schema), sopsHeader, provider.Header()); err != nil {
+	}
+	if o.release != "" {
+		if err := appendTo(filepath.Join(build, "rig.yaml"), `rig: "`+o.release+`"`+"\n"); err != nil {
 			return err
 		}
-	case secretsNone:
-		if err := replaceIn(filepath.Join(build, secrets.Schema), sopsHeader, ""); err != nil {
+		if err := replaceIn(filepath.Join(build, filepath.FromSlash(rigts.ModulesManifest)), exampleCopiedFrom, `"version": "`+o.release+`"`); err != nil {
+			return err
+		}
+	}
+	if o.skill == skillLocal {
+		if _, err := skills.InstallLocal(build, config.DefaultSkillSource, o.release); err != nil {
 			return err
 		}
 	}
@@ -104,29 +118,28 @@ func (o newOptions) adjust(build string) error {
 	return os.WriteFile(path, []byte(o.workflowYAML()), 0o600)
 }
 
-// agentDirs are the chosen agents in the order new offers them, with their folders.
-func (o newOptions) agentDirs() []agentChoice {
-	return slices.DeleteFunc(slices.Clone(agentChoices), func(choice agentChoice) bool { return !slices.Contains(o.agents, choice.name) })
+// withoutValues takes the values out of the example: .env.schema goes, and the module that reads
+// one reads none.
+func withoutValues(build string) error {
+	module := filepath.Join(build, filepath.FromSlash(baseModule))
+	return errors.Join(
+		os.Remove(filepath.Join(build, secrets.Schema)),
+		replaceIn(module, valuesImport, noneImport),
+		replaceIn(module, valueRead, noValueRead),
+	)
 }
 
-// agentsTS is the agents line of rig.ts, on one line while no agent names a folder.
-func agentsTS(agents []agentChoice) string {
-	entries := make([]string, len(agents))
-	withDir := false
-	for i, a := range agents {
-		entries[i] = a.name + ": {}"
-		if a.dir != "" {
-			entries[i] = fmt.Sprintf("%s: { dir: %q }", a.name, a.dir)
-			withDir = true
+func (o newOptions) agentsForField() string {
+	var entries []string
+	for _, name := range agentChoices {
+		if slices.Contains(o.agents, name) {
+			entries = append(entries, name+": {}")
 		}
 	}
-	switch {
-	case len(agents) == 0:
-		return "    agents: {},\n"
-	case !withDir:
-		return "    agents: { " + strings.Join(entries, ", ") + " },\n"
+	if len(entries) == 0 {
+		return "for: {}"
 	}
-	return "    agents: {\n      " + strings.Join(entries, ",\n      ") + ",\n    },\n"
+	return "for: { " + strings.Join(entries, ", ") + " }"
 }
 
 // workflowYAML is a GitHub Actions workflow that checks the config with this aqt-rig's release,
@@ -145,20 +158,17 @@ jobs:
       AQT_RIG_REPO: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Node and TypeScript as mise.toml pins them.
-      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
       - name: Install aqt-rig %[1]s
         run: |
-          url=https://github.com/Aquitano/aqt-rig/releases/download/v%[1]s
+          url=%[3]s/download/v%[1]s
           curl -fsSLO "$url/%[2]s"
           curl -fsSL "$url/checksums.txt" | grep ' %[2]s$' | sha256sum -c -
           tar -xzf %[2]s aqt-rig
           sudo install aqt-rig /usr/local/bin/aqt-rig
+      # The Varlock and TypeScript this aqt-rig pins, so validate checks the values and the types.
+      - run: aqt-rig tools --install-tools auto
       - run: aqt-rig validate
-      # Writes .rig/aqt-rig.ts and the source types for tsc.
-      - run: aqt-rig build
-      - run: mise exec -- tsc --noEmit
-`, o.release, archive)
+`, o.release, archive, config.Releases)
 }
 
 // moveInto renames build to dir, or moves its entries into dir when dir is an existing folder,
@@ -236,8 +246,17 @@ func replaceIn(path, old, replacement string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(string(data), old) {
-		return fmt.Errorf("%s has no %q to replace", path, old)
+	if n := strings.Count(string(data), old); n != 1 {
+		return fmt.Errorf("%s has %d of %q to replace, not one", path, n, old)
 	}
 	return os.WriteFile(path, []byte(strings.Replace(string(data), old, replacement, 1)), 0o600)
+}
+
+func appendTo(path, text string) error {
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(text)
+	return errors.Join(err, file.Close())
 }

@@ -2,12 +2,14 @@ package cli_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -21,8 +23,10 @@ import (
 	"github.com/Aquitano/aqt-rig/internal/config"
 	"github.com/Aquitano/aqt-rig/internal/lock"
 	"github.com/Aquitano/aqt-rig/internal/rigtest"
+	"github.com/Aquitano/aqt-rig/internal/skills"
 	"github.com/Aquitano/aqt-rig/internal/state"
 	"github.com/Aquitano/aqt-rig/internal/sync"
+	rigskill "github.com/Aquitano/aqt-rig/skills"
 )
 
 const binary = "/opt/aqt-rig/aqt-rig"
@@ -36,6 +40,8 @@ type fakeMachine struct {
 	tools []string
 	// home is the folder the programs run from.
 	home string
+	// noScheduler leaves the scheduler's program off the tool path, as in a container.
+	noScheduler bool
 }
 
 func newFakeMachine() *fakeMachine {
@@ -57,9 +63,11 @@ func (m *fakeMachine) run(_ context.Context, name string, args ...string) ([]byt
 			m.tools = m.tools[1:]
 		}
 		return []byte(answer), nil
+	case name == "mise" && args[0] == "outdated":
+		return []byte("{}"), nil
 	case name == "mise":
 		return nil, nil
-	case name == "brew":
+	case name == "brew" || m.noScheduler && slices.Contains([]string{"systemctl", "launchctl", "schtasks"}, name):
 		return nil, &command.Error{Name: name, Args: args, Code: -1, Err: command.ErrNotFound}
 	case containsAny(args, loads):
 		m.loaded[job] = true
@@ -120,6 +128,7 @@ func (f *fixture) expect(want int, args ...string) string {
 }
 
 func TestInitClonesAppliesAndSchedulesAndASecondInitChangesNothing(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	remote := f.withRemote()
 	f.machine = newFakeMachine()
@@ -174,6 +183,7 @@ func TestInitClonesAppliesAndSchedulesAndASecondInitChangesNothing(t *testing.T)
 }
 
 func TestTimerOffRemovesTheJobAfterTheCheckoutIsGone(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	f.expect(0, "--repo", f.repo, "init", "--profile", "main")
@@ -198,6 +208,7 @@ func mapsEqual(a, b map[string]string) bool {
 }
 
 func TestInitKeepsTheRememberedProfileAndASwitchRemovesOnlyTheOldProfilesLinks(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.setModule(rigtest.Module{Dir: "work", Link: rigtest.Paths{{"~/.workrc", "workrc"}}})
 	f.write(f.repo, "work/workrc", "work\n")
@@ -225,6 +236,7 @@ func TestInitKeepsTheRememberedProfileAndASwitchRemovesOnlyTheOldProfilesLinks(t
 }
 
 func TestInitStopsBeforeWritingAnythingWhenItCannot(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	if out := f.expect(1, "--repo", filepath.Join(f.home, "missing"), "init"); out != "" || !strings.Contains(f.err.String(), "which has no rig.yaml") {
 		t.Errorf("init without a checkout or URL:\n%s%s", out, f.err.String())
@@ -236,6 +248,7 @@ func TestInitStopsBeforeWritingAnythingWhenItCannot(t *testing.T) {
 }
 
 func TestTheHomeFlagAndTheTimerNameReachAJobOfThatHomesOwn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "linux" {
 		t.Skip("systemd has no timer for another home")
 	}
@@ -277,6 +290,7 @@ func TestTheHomeFlagAndTheTimerNameReachAJobOfThatHomesOwn(t *testing.T) {
 }
 
 func TestOnLinuxAnotherHomeGetsNoTimer(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("systemd loads user units only from the user's own home")
 	}
@@ -300,6 +314,7 @@ func TestOnLinuxAnotherHomeGetsNoTimer(t *testing.T) {
 }
 
 func TestARealApplyForAnotherHomeWarnsThatStepsRunOnThisMachine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	other := t.TempDir()
 	const warning = "--home only changes HOME"
@@ -311,6 +326,8 @@ func TestARealApplyForAnotherHomeWarnsThatStepsRunOnThisMachine(t *testing.T) {
 	}
 	if out := f.expect(0, "--home", other, "--repo", f.repo, "apply"); strings.Count(out, warning) != 1 {
 		t.Errorf("an apply for another home did not warn once:\n%s", out)
+	} else if strings.Contains(out, "USERPROFILE") != (runtime.GOOS == "windows") {
+		t.Errorf("USERPROFILE in --home warning on %s:\n%s", runtime.GOOS, out)
 	}
 	if _, err := os.Stat(state.Open(other).Dir()); err != nil {
 		t.Errorf("apply with --home kept no state there: %v", err)
@@ -319,6 +336,7 @@ func TestARealApplyForAnotherHomeWarnsThatStepsRunOnThisMachine(t *testing.T) {
 
 // Typed in another checkout, a bare timer on would schedule that one instead.
 func TestStatusAdvisesTimerOnForTheRepoItShows(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	f.dir = t.TempDir()
@@ -329,6 +347,7 @@ func TestStatusAdvisesTimerOnForTheRepoItShows(t *testing.T) {
 }
 
 func TestStatusSaysTheJobIsOutdatedUntilTimerOnSchedulesThisBinary(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	f.executable = "/opt/aqt-rig/1.0.0/aqt-rig"
@@ -346,6 +365,7 @@ func TestStatusSaysTheJobIsOutdatedUntilTimerOnSchedulesThisBinary(t *testing.T)
 const lingerHint = "runs only while you are logged in; to run it at boot: sudo loginctl enable-linger tester"
 
 func TestStatusOnLinuxSaysWhenTheJobRunsOnlyWhileYouAreLoggedIn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("lingering is systemd's")
 	}
@@ -366,6 +386,7 @@ func TestStatusOnLinuxSaysWhenTheJobRunsOnlyWhileYouAreLoggedIn(t *testing.T) {
 }
 
 func TestTimerOnOnLinuxWarnsWhenTheJobRunsOnlyWhileYouAreLoggedIn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("lingering is systemd's")
 	}
@@ -382,6 +403,7 @@ func TestTimerOnOnLinuxWarnsWhenTheJobRunsOnlyWhileYouAreLoggedIn(t *testing.T) 
 }
 
 func TestUpgradeRunsThePackageManagersFromTheHomeFlag(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	other := t.TempDir()
@@ -392,6 +414,7 @@ func TestUpgradeRunsThePackageManagersFromTheHomeFlag(t *testing.T) {
 }
 
 func TestUpgradeFromTheCommandLineShowsInStatus(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	tools := func(version string) string {
@@ -408,6 +431,7 @@ func TestUpgradeFromTheCommandLineShowsInStatus(t *testing.T) {
 }
 
 func TestVersionSaysWhatTheBuildKnows(t *testing.T) {
+	t.Parallel()
 	checkout := &debug.BuildInfo{Main: debug.Module{Version: "v0.0.0-20261201162256-7742a1e06e77+dirty"}, Settings: []debug.BuildSetting{
 		{Key: "vcs.revision", Value: "7742a1e06e77aaaabbbbccccddddeeeeffff0000"}, {Key: "vcs.time", Value: "2026-12-01T16:22:56Z"}, {Key: "vcs.modified", Value: "true"},
 	}}
@@ -429,6 +453,7 @@ func TestVersionSaysWhatTheBuildKnows(t *testing.T) {
 }
 
 func TestInitStillSchedulesWhenAStepFails(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	if out := f.expect(1, "--repo", f.repo, "init", "--profile", "work"); !strings.Contains(out, "failed   broken") {
@@ -440,6 +465,7 @@ func TestInitStillSchedulesWhenAStepFails(t *testing.T) {
 }
 
 func TestInitWithoutATerminalMovesARealFileAsideAndLinks(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.machine = newFakeMachine()
 	f.setModule(rigtest.Module{
@@ -479,7 +505,7 @@ func TestNewWritesTheExampleThatInitSetsUpAndNeverWritesOverAFolder(t *testing.T
 	}
 	t.Setenv(gitDir, filepath.Join(t.TempDir(), "elsewhere"))
 
-	out := f.expect(0, "new", dir)
+	out := f.expect(0, "new", dir, "--values")
 	if err := os.Unsetenv(gitDir); err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +527,20 @@ func TestNewWritesTheExampleThatInitSetsUpAndNeverWritesOverAFolder(t *testing.T
 	})
 	example := snapshot(t, filepath.Join("..", "..", "examples", "config-repo"))
 	maps.DeleteFunc(example, func(path, _ string) bool { return strings.HasPrefix(path, ".rig"+string(filepath.Separator)) })
+	example["rig.yaml"] += "rig: \"1.2.3\"\n"
+	manifest := filepath.Join("lib", "modules.json")
+	example[manifest] = strings.Replace(example[manifest], `"version": "dev"`, `"version": "1.2.3"`, 1)
+	files, err := rigskill.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		data := file.Data
+		if file.Name == rigskill.Main {
+			data = skills.Render(data, "1.2.3")
+		}
+		example[filepath.Join("common", "agents", "skills", "aqt-rig", file.Name)] = string(data)
+	}
 	if !mapsEqual(written, example) {
 		t.Errorf("new wrote\n%v\nthe example is\n%v", written, example)
 	}
@@ -559,7 +599,7 @@ func TestNewFillsTheEmptyFolderItRunsIn(t *testing.T) {
 func TestNewWritesARepoThatAppliesWithoutARuntime(t *testing.T) {
 	f := setup(t)
 	dir := filepath.Join(f.home, "config")
-	f.expect(0, "new", dir, "--secrets", "none")
+	f.expect(0, "new", dir, "--values")
 	if schema, err := os.ReadFile(filepath.Join(dir, ".env.schema")); err != nil || strings.Contains(string(schema), "@setValuesBulk") {
 		t.Errorf(".env.schema: %s %v", schema, err)
 	}
@@ -570,41 +610,25 @@ func TestNewWritesARepoThatAppliesWithoutARuntime(t *testing.T) {
 	}
 }
 
-// A dry run and diff plan from a stale lock file built in memory and write nothing; a real
-// apply writes it.
-func TestOnlyARealApplyWritesAStaleLockFile(t *testing.T) {
+// apply, a dry run and diff run rig.ts as it is, so an edit needs no build first.
+func TestApplyUsesAnEditOfRigTSWithoutABuild(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	dir := filepath.Join(f.home, "config")
 	f.expect(0, "new", dir)
 	f.writeIn(dir, "base/inputrc", "set editing-mode vi\n")
-	f.writeIn(dir, "base/rig.ts", `import { module } from "../.rig/aqt-rig.ts";
-
-export const base = module(import.meta, {
-  link: { "~/.editorconfig": "editorconfig", "~/.inputrc": "inputrc" },
-});
-`)
-	built, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(config.LockFile)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale := ".rig/rig.lock.yaml is stale (base/rig.ts changed since it was generated); planned from rig.ts as it is, and the next apply or aqt-rig build writes it"
-	for _, args := range [][]string{{"apply", "--dry-run"}, {"diff"}} {
-		out := f.expect(0, append([]string{"--repo", dir}, args...)...)
-		if !strings.Contains(out, stale) {
-			t.Errorf("%s does not say %q:\n%s", args[0], stale, out)
-		}
-		if now, _ := os.ReadFile(filepath.Join(dir, filepath.FromSlash(config.LockFile))); string(now) != string(built) {
-			t.Errorf("%s wrote the lock file", args[0])
-		}
-	}
+	editorconfig := `m.link("~/.editorconfig", "base/editorconfig");`
+	f.writeIn(dir, "modules/base.ts", strings.Replace(mustRead(t, filepath.Join(dir, "modules", "base.ts")), editorconfig, editorconfig+`
+  m.link("~/.inputrc", "base/inputrc");`, 1))
 	if out := f.expect(0, "--repo", dir, "apply", "--dry-run"); !strings.Contains(out, "~/.inputrc: would be created") {
 		t.Errorf("the dry run did not plan from rig.ts:\n%s", out)
 	}
+	f.expect(0, "--repo", dir, "diff")
 	f.expect(0, "--repo", dir, "apply")
-	if status, err := config.CheckLock(dir); err != nil || status.State != config.LockFresh {
-		t.Errorf("lock file after apply: %v %v", status, err)
+	if _, err := os.Lstat(filepath.Join(f.home, ".inputrc")); err != nil {
+		t.Errorf("apply did not use the edit: %v", err)
 	}
-	f.expect(0, "--repo", dir, "--home", filepath.Join(f.home, "not-there"), "build")
+	f.expect(0, "--repo", dir, "--home", filepath.Join(f.home, "not-there"), "validate")
 }
 
 func (f *fixture) writeIn(dir, path, text string) {
@@ -614,67 +638,64 @@ func (f *fixture) writeIn(dir, path, text string) {
 	}
 }
 
-// A repo from new builds and is valid; init on it with a stale lock file builds it and
-// sets the machine up, with no runtime on PATH.
+// A repo from new builds and is valid; init on it after an edit runs rig.ts as it is and sets the
+// machine up, with no runtime on PATH.
 func TestARepoFromNewValidatesAndInitialises(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.env["PATH"] = t.TempDir()
 	dir := filepath.Join(f.home, "config")
-	f.expect(0, "new", dir, "--secrets", "none")
+	f.expect(0, "new", dir)
 	f.expect(0, "--repo", dir, "validate")
 
-	f.writeIn(dir, "base/rig.ts", "// edited\n"+mustRead(t, filepath.Join(dir, "base", "rig.ts")))
+	f.writeIn(dir, "modules/base.ts", "// edited\n"+mustRead(t, filepath.Join(dir, "modules", "base.ts")))
 	out := f.expect(0, "--repo", dir, "init", "--no-timer")
-	if !strings.Contains(out, ".rig/rig.lock.yaml was stale") || !strings.Contains(out, "this machine is set up") {
+	if !strings.Contains(out, "this machine is set up") {
 		t.Errorf("init:\n%s", out)
-	}
-	if status, err := config.CheckLock(dir); err != nil || status.State != config.LockFresh {
-		t.Errorf("lock file after init: %v %v", status, err)
 	}
 	if _, err := os.Lstat(filepath.Join(f.home, ".editorconfig")); err != nil {
 		t.Errorf("init made no link: %v", err)
 	}
 }
 
-// Sync builds the lock file it needs, or holds back with the reason when rig.ts fails.
-func TestSyncBuildsTheLockFileOrHoldsBackWithTheReason(t *testing.T) {
+// Sync runs rig.ts and applies, or records why rig.ts does not build.
+func TestSyncRunsRigTSOrRecordsWhyItDoesNotBuild(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	dir := filepath.Join(f.home, "config")
-	f.expect(0, "new", dir, "--secrets", "none")
-	gitconfig := filepath.Join(t.TempDir(), "gitconfig")
-	f.write(filepath.Dir(gitconfig), "gitconfig", "[user]\n name = t\n email = t@example.test\n[core]\n autocrlf = false\n")
-	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	f.expect(0, "new", dir)
 	commit := func(message string) {
 		f.git(dir, "add", "-A")
 		f.git(dir, "commit", "-qm", message)
 	}
 	commit("feat: config in TypeScript, built on each machine")
-	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(config.LockFile))); err != nil {
-		t.Fatal(err)
-	}
 
 	out := f.expect(0, "--repo", dir, "sync")
-	if !strings.Contains(out, "built    .rig/rig.lock.yaml from rig.ts") || !strings.Contains(out, "done     ok") {
+	if !strings.Contains(out, "done     ok") {
 		t.Errorf("sync:\n%s", out)
-	}
-	if status, err := config.CheckLock(dir); err != nil || status.State != config.LockFresh {
-		t.Errorf("the local lock file after sync: %v %v", status, err)
 	}
 	if _, err := os.Lstat(filepath.Join(f.home, ".editorconfig")); err != nil {
 		t.Errorf("sync applied nothing: %v", err)
 	}
 
-	// status chooses the profile before it reads anything, which a stale lock file would stop
-	// on a machine that remembers none; init remembers one.
+	// status chooses the profile before it reads anything, which a rig.ts that does not build
+	// would stop on a machine that remembers none; init remembers one.
 	system, _ := config.CurrentOS()
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(dir)+"\nprofile: "+map[config.OS]string{config.Linux: "lin", config.Mac: "mac", config.Windows: "win"}[system]+"\n")
 	f.writeIn(dir, "rig.ts", "throw new Error(\"not yet\");\n"+mustRead(t, filepath.Join(dir, "rig.ts")))
 	commit("feat: a rig.ts that fails")
-	f.expect(0, "--repo", dir, "sync")
-	want := "aqt-rig: .rig/rig.lock.yaml is stale and could not be built here: could not run rig.ts: Error: not yet at rig.ts:1:7\n"
-	if out := f.expect(0, "--repo", dir, "status", "--brief"); out != want {
-		t.Errorf("status --brief = %q, want %q", out, want)
+	f.expect(1, "--repo", dir, "sync")
+	var s struct {
+		Apply struct {
+			State string `json:"state"`
+			Error string `json:"error"`
+		} `json:"apply"`
+	}
+	if err := json.Unmarshal([]byte(f.expect(0, "--repo", dir, "status", "--json")), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Apply.State != "error" || !strings.Contains(s.Apply.Error, "Error: not yet at rig.ts:1:7") {
+		t.Errorf("status --json after a rig.ts that does not build: apply %+v", s.Apply)
 	}
 }
 
@@ -700,27 +721,64 @@ func mustRead(t *testing.T, path string) string {
 	return string(data)
 }
 
-// A run that writes takes the run lock before it builds a stale lock file, so it never changes
-// the lock file under a running sync.
+// A run that writes takes the run lock before it runs rig.ts, so it never writes .rig/aqt-rig.ts
+// under a running sync.
 func TestARunThatWritesTakesTheRunLockBeforeItBuilds(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	dir := filepath.Join(f.home, "config")
 	f.expect(0, "new", dir)
-	f.writeIn(dir, "base/rig.ts", "// edited\n"+mustRead(t, filepath.Join(dir, "base", "rig.ts")))
-	before := mustRead(t, filepath.Join(dir, filepath.FromSlash(config.LockFile)))
+	f.writeIn(dir, "modules/base.ts", "// edited\n"+mustRead(t, filepath.Join(dir, "modules", "base.ts")))
+	helper := filepath.Join(dir, ".rig", "aqt-rig.ts")
+	if err := os.Remove(helper); err != nil {
+		t.Fatal(err)
+	}
 	held, err := lock.Take(sync.LockFile(state.Open(f.home)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = held.Release() }()
-	for _, args := range [][]string{{"apply"}, {"init", "--no-timer"}, {"build"}} {
+	for _, args := range [][]string{{"apply"}, {"init", "--no-timer"}} {
 		f.err.Reset()
 		f.expect(1, append([]string{"--repo", dir}, args...)...)
 		if !strings.Contains(f.err.String(), "another aqt-rig run is in progress") {
 			t.Errorf("%s while a sync runs:\n%s", args[0], f.err.String())
 		}
 	}
-	if mustRead(t, filepath.Join(dir, filepath.FromSlash(config.LockFile))) != before {
-		t.Error("a run that waited for the lock built the lock file")
+	if _, err := os.Stat(helper); err == nil {
+		t.Error("a run that waited for the lock wrote .rig/aqt-rig.ts")
+	}
+}
+
+// Neither command reads a profile, so neither needs rig.ts to have run in this process. A repo
+// that new wrote has a rig.ts nothing ran yet, unlike the fixture's.
+func TestUpgradeAndTimerOnRunBeforeRigTSHasRun(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.machine = newFakeMachine()
+	dir := filepath.Join(t.TempDir(), "repo")
+	f.expect(0, "new", dir)
+	f.expect(0, "--repo", dir, "upgrade", "--dry-run")
+	f.expect(0, "--repo", dir, "timer", "on")
+}
+
+// A machine without systemd, such as a container, has no scheduler to ask, so its status has no
+// timer finding and no lingering advice.
+func TestStatusWithoutASchedulerHasNoTimerFinding(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.machine = newFakeMachine()
+	f.machine.noScheduler = true
+	f.lingerDir = t.TempDir()
+	s := document(t, f.expect(0, "--repo", f.repo, "status", "--json"))
+	timer, _ := s["timer"].(map[string]any)
+	health, _ := s["health"].(map[string]any)
+	findings, _ := health["findings"].([]any)
+	timerFinding := slices.ContainsFunc(findings, func(f any) bool {
+		code := f.(map[string]any)["code"]
+		return code == "timer-unknown" || code == "linger-off"
+	})
+	if !reflect.DeepEqual(timer, map[string]any{"state": "unknown"}) || timerFinding {
+		t.Errorf("timer %v, health %v", timer, health)
 	}
 }

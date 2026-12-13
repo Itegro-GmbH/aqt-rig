@@ -16,10 +16,10 @@ import (
 	"github.com/Aquitano/aqt-rig/internal/state"
 )
 
-// Load plans the skill links the config's skills block asks for, with the commands skills need
-// looked up on the tool path. Without agents in the block nothing is linked.
-func Load(home, repo string, getenv func(string) string) (Plan, error) {
-	settings, err := config.LoadSkills(repo)
+// Load plans the skill links the m.skills calls of a profile ask for, with the commands skills
+// need looked up on the tool path. Without such calls nothing is linked.
+func Load(home, repo, profile string, getenv func(string) string) (Plan, error) {
+	settings, err := config.LoadSkills(repo, profile)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -39,7 +39,7 @@ type Status int
 const (
 	// Link asks package links for a link from the agent's folder to the skill.
 	Link Status = iota
-	// Excluded is a skill the agent's profile leaves out.
+	// Excluded is a skill the agent's only or exclude leaves out.
 	Excluded
 	// CommandMissing is a skill whose required command is not on the tool path.
 	CommandMissing
@@ -48,7 +48,8 @@ const (
 type Skill struct {
 	Name   string
 	Status Status
-	// Command is the missing command for CommandMissing.
+	// Command is the missing command, for CommandMissing and for an Excluded skill whose command is
+	// missing too, which a held run that the last apply selected it for must not link.
 	Command string
 	Path    string
 }
@@ -84,7 +85,7 @@ func (p Plan) Wants(home string) []links.Want {
 		for _, skill := range agent.Skills {
 			if skill.Status == Link {
 				backup := filepath.Join(agent.Dir+".pre-aqt-rig", skill.Name)
-				wants = append(wants, links.Want{Target: Display(skill.Path, home), Path: skill.Path, Source: path.Join(p.Source, skill.Name), Backup: backup})
+				wants = append(wants, links.Want{Target: Display(skill.Path, home), Path: skill.Path, Source: path.Join(p.Source, skill.Name), Backup: backup, From: agent.Dir})
 			}
 		}
 	}
@@ -113,19 +114,19 @@ func MakePlan(home, repo string, settings config.Skills, found func(command stri
 	managed := []string{source}
 	for _, agent := range settings.Agents {
 		if !insideHome(home, agent.Path(home)) {
-			return Plan{}, fmt.Errorf("skills: agent %s: %s leads out of the home folder through a link", agent.Name, agent.Dir)
+			return Plan{}, fmt.Errorf("skills: %s leads out of the home folder through a link", agent.Dir)
 		}
 		managed = append(managed, links.Canonical(agent.Path(home)))
 	}
-	missing := map[string]string{}
-	for skill, command := range settings.Requires {
-		if !found(command) {
-			missing[skill] = command
-		}
-	}
 	plan := Plan{Source: settings.Source}
 	for _, agent := range settings.Agents {
-		plan.Agents = append(plan.Agents, planAgent(agent.Name, agent.Path(home), source, names, agent.Exclude, missing, managed))
+		missing := map[string]string{}
+		for skill, command := range agent.Requires {
+			if !found(command) {
+				missing[skill] = command
+			}
+		}
+		plan.Agents = append(plan.Agents, planAgent(agent, agent.Path(home), source, names, missing, managed))
 	}
 	return plan, nil
 }
@@ -145,15 +146,15 @@ func Names(source string) ([]string, error) {
 	return names, nil
 }
 
-func planAgent(name, dir, source string, skills, exclude []string, missing map[string]string, managed []string) Agent {
-	agent := Agent{Name: name, Dir: dir}
+func planAgent(settings config.SkillAgent, dir, source string, skills []string, missing map[string]string, managed []string) Agent {
+	agent := Agent{Name: settings.Dir, Dir: dir}
 	if target, ok := links.Target(dir); ok {
 		agent.Blocked, agent.LinkTarget = true, target
 		return agent
 	}
 	selected := map[string]bool{}
 	for _, skill := range skills {
-		if _, gone := missing[skill]; !gone && !excluded(skill, exclude) {
+		if _, gone := missing[skill]; !gone && settings.Gets(skill) {
 			selected[skill] = true
 		}
 	}
@@ -161,25 +162,16 @@ func planAgent(name, dir, source string, skills, exclude []string, missing map[s
 	for _, skill := range skills {
 		entry := Skill{Name: skill, Path: filepath.Join(dir, skill)}
 		switch command, gone := missing[skill]; {
+		case !settings.Gets(skill):
+			entry.Status, entry.Command = Excluded, command
 		case gone:
 			entry.Status, entry.Command = CommandMissing, command
-		case !selected[skill]:
-			entry.Status = Excluded
 		default:
 			entry.Status = Link
 		}
 		agent.Skills = append(agent.Skills, entry)
 	}
 	return agent
-}
-
-func excluded(skill string, patterns []string) bool {
-	for _, pattern := range patterns {
-		if ok, _ := path.Match(pattern, skill); ok {
-			return true
-		}
-	}
-	return false
 }
 
 func removals(dir, source string, selected map[string]bool, managed []string) []Removal {
@@ -234,10 +226,16 @@ func insideHome(home, dir string) bool {
 // Layout is where the plan links skills from and into. An agent whose folder is blocked gets no
 // link, so it is not part of it.
 func (p Plan) Layout(repo string) state.SkillLayout {
-	layout := state.SkillLayout{Source: links.Canonical(filepath.Join(repo, filepath.FromSlash(p.Source)))}
+	layout := state.SkillLayout{Source: links.Canonical(filepath.Join(repo, filepath.FromSlash(p.Source))), Selected: map[string][]string{}}
 	for _, agent := range p.Agents {
-		if !agent.Blocked {
-			layout.Dirs = append(layout.Dirs, agent.Dir)
+		if agent.Blocked {
+			continue
+		}
+		layout.Dirs = append(layout.Dirs, agent.Dir)
+		for _, skill := range agent.Skills {
+			if skill.Status != Excluded {
+				layout.Selected[agent.Dir] = append(layout.Selected[agent.Dir], skill.Name)
+			}
 		}
 	}
 	return layout
@@ -319,7 +317,7 @@ func sameRealFolder(home string, agents []config.SkillAgent) error {
 		for _, b := range agents[i+1:] {
 			x, y := links.Canonical(a.Path(home)), links.Canonical(b.Path(home))
 			if links.SamePath(x, y) || inside(x, y) || inside(y, x) {
-				return fmt.Errorf("skills: agents %s and %s link into the same folder %s through a link; give each agent a folder of its own", a.Name, b.Name, x)
+				return fmt.Errorf("skills: %s and %s link into the same folder %s through a link; give each its own folder", a.Dir, b.Dir, x)
 			}
 		}
 	}

@@ -37,7 +37,7 @@ const gcLimit = MemoryLimit + MemoryLimit/4
 const PrintLimit = 1 << 20
 
 // ResultLimit is how much JSON rig.ts may evaluate to, a thousand times what a config needs, since
-// aqt-rig holds it in memory to write the lock file.
+// aqt-rig holds it in memory as the plan.
 const ResultLimit = 16 << 20
 
 type limitedWriter struct {
@@ -98,6 +98,11 @@ func Child(args []string, stdout, stderr io.Writer) (code int, ok bool) {
 			fmt.Fprintf(stderr, "aqt-rig: rig.ts printed %d bytes more than the %d KiB shown\n", printed.dropped, PrintLimit>>10)
 		}
 		if o.err != nil {
+			var problem *config.Error
+			if errors.As(o.err, &problem) {
+				data, _ := json.Marshal(failedAt{File: problem.Path, Line: problem.Line, Message: problem.Message})
+				_, _ = stdout.Write(data)
+			}
 			fmt.Fprintln(stderr, readable(o.err.Error()))
 			return 1, true
 		}
@@ -108,6 +113,22 @@ func Child(args []string, stdout, stderr io.Writer) (code int, ok bool) {
 		return 0, true
 	}
 }
+
+// An empty Message keeps the build's full diagnostic, including the column and stack.
+type failedAt struct {
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Message string `json:"message"`
+}
+
+// locatedBuildError is a build that failed at a line of the repo: its message, and the problem on
+// the line.
+type locatedBuildError struct {
+	error
+	problem *config.Error
+}
+
+func (r locatedBuildError) Unwrap() []error { return []error{r.error, r.problem} }
 
 // enginePosition is a position in a stack frame of the engine: a line, a column that counts from
 // 0, and the offset of the instruction.
@@ -199,7 +220,12 @@ func (rt Runtime) run(ctx context.Context, repo string) (evaluated, error) {
 	case ctx.Err() != nil:
 		return evaluated{}, fmt.Errorf("could not run %s: %w", config.EntryFile, ctx.Err())
 	case err != nil && printed != "":
-		return evaluated{}, fmt.Errorf("could not run %s:\n%s", config.EntryFile, printed)
+		failed := fmt.Errorf("could not run %s:\n%s", config.EntryFile, printed)
+		var at failedAt
+		if json.Unmarshal(stdout.Bytes(), &at) == nil && at.File != "" {
+			return evaluated{}, locatedBuildError{failed, &config.Error{Path: at.File, Line: at.Line, Message: at.Message}}
+		}
+		return evaluated{}, failed
 	case err != nil:
 		return evaluated{}, fmt.Errorf("could not run %s: %w", config.EntryFile, err)
 	}

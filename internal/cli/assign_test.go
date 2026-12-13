@@ -20,11 +20,10 @@ func withLabProfile(f *fixture) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	registry := map[string]any{"REGISTRY": "registry.example.test"}
 	f.setModule(rigtest.Module{Dir: "lab", Link: rigtest.Paths{{"~/.labrc", "labrc"}, {"~/.toolrc", "toolrc"}}})
 	f.setProfiles(map[string]rigtest.Profile{
-		"main": {OS: system, Use: []string{"base"}, Vars: registry},
-		"lab":  {OS: system, Use: []string{"base", "lab"}, Vars: registry},
+		"main": {OS: system, Use: []string{"base"}},
+		"lab":  {OS: system, Use: []string{"base", "lab"}},
 	}, map[config.OS]string{system: "main"})
 	f.write(f.repo, "lab/labrc", "lab\n")
 	f.write(f.repo, "lab/toolrc", "tool\n")
@@ -34,6 +33,7 @@ func withLabProfile(f *fixture) {
 // applies it unattended, which replaces nothing in the way and names it in status, and
 // machine.yaml keeps its profile.
 func TestSyncAppliesAnAssignedProfileUnattended(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	remote := f.withRemote()
@@ -48,7 +48,7 @@ func TestSyncAppliesAnAssignedProfileUnattended(t *testing.T) {
 	f.git(f.repo, "clone", "-q", remote, hub)
 	f.write(hub, "machines.yaml", "m-91bc: main\nm-7f3a: lab\n")
 	f.git(hub, "add", "machines.yaml")
-	f.git(hub, "-c", "commit.gpgsign=false", "commit", "-qm", "assign lab")
+	f.git(hub, "commit", "-qm", "assign lab")
 	f.git(hub, "push", "-q", "origin", "main")
 
 	out := f.expect(0, "--repo", f.repo, "sync")
@@ -85,7 +85,7 @@ func TestSyncAppliesAnAssignedProfileUnattended(t *testing.T) {
 	}
 
 	f.write(hub, "machines.yaml", "m-7f3a: lba\n")
-	f.git(hub, "-c", "commit.gpgsign=false", "commit", "-qam", "assign a typo")
+	f.git(hub, "commit", "-qam", "assign a typo")
 	f.git(hub, "push", "-q", "origin", "main")
 	f.expect(1, "--repo", f.repo, "sync")
 	var s struct {
@@ -108,6 +108,7 @@ func TestSyncAppliesAnAssignedProfileUnattended(t *testing.T) {
 // given to init is applied now, with a line that the assignment wins at the next sync; without
 // one, the assignment wins.
 func TestInitKeepsTheRememberedProfileAndNamesAnAssignment(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.repo, "machines.yaml", "m-7f3a: lab\n")
@@ -134,6 +135,7 @@ func TestInitKeepsTheRememberedProfileAndNamesAnAssignment(t *testing.T) {
 // init on a checkout machine.yaml does not remember applies the assigned profile and saves no
 // profile, since the remembered one belongs to the other checkout.
 func TestInitOnAnotherCheckoutSavesNoProfileWhenAssigned(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.repo, "machines.yaml", "m-7f3a: lab\n")
@@ -150,6 +152,7 @@ func TestInitOnAnotherCheckoutSavesNoProfileWhenAssigned(t *testing.T) {
 // init writes the id and the URL to machine.yaml and the token to report.token, keeps the checkout
 // machine.yaml remembers, and a flag left out keeps what machine.yaml has.
 func TestInitEnrollsAMachineAndKeepsItsCheckout(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	remote := f.withRemote()
 	h := newHub(t)
@@ -183,6 +186,7 @@ func TestInitEnrollsAMachineAndKeepsItsCheckout(t *testing.T) {
 // still applies its own assignment, and validate lists every bad entry, a repeated id and a merge
 // key included.
 func TestABadEntryInMachinesYAMLStopsOnlyItsMachine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\nid: m-7f3a\n")
@@ -212,6 +216,7 @@ func TestABadEntryInMachinesYAMLStopsOnlyItsMachine(t *testing.T) {
 // An alias used as a key names no machine, so it neither assigns that machine a profile nor
 // repeats its id; validate lists it.
 func TestAnAliasInMachinesYAMLAssignsNoMachine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\nid: m-7f3a\n")
@@ -229,6 +234,7 @@ func TestAnAliasInMachinesYAMLAssignsNoMachine(t *testing.T) {
 // An anchor on a profile stops the machine the entry names, rather than letting it fall back to
 // the profile it remembers.
 func TestAnAnchoredProfileStopsItsMachine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\nid: m-7f3a\n")
@@ -243,6 +249,7 @@ func TestAnAnchoredProfileStopsItsMachine(t *testing.T) {
 // An entry of machines.yaml without a profile stops the machine it names, rather than letting it
 // fall back to the profile it remembers, and validate lists it.
 func TestAnEntryWithoutAProfileStopsItsMachine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.write(f.home, ".config/aqt-rig/machine.yaml", "repo: "+filepath.ToSlash(f.repo)+"\nprofile: main\nid: m-7f3a\n")
 	f.write(f.repo, "machines.yaml", "m-7f3a:\nm-91bc: main\n")
@@ -262,6 +269,7 @@ func TestAnEntryWithoutAProfileStopsItsMachine(t *testing.T) {
 // A machine.yaml that does not parse stops sync before it chooses a profile, so a machine that
 // machines.yaml assigns a profile never falls back to the one machine.yaml remembers.
 func TestABrokenMachineYAMLStopsSyncRatherThanDropTheAssignment(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	withLabProfile(f)
 	f.write(f.repo, "machines.yaml", "m-7f3a: lab\n")
@@ -271,7 +279,7 @@ func TestABrokenMachineYAMLStopsSyncRatherThanDropTheAssignment(t *testing.T) {
 	f.expect(0, "--repo", f.repo, "sync")
 	f.write(f.repo, "notes.md", "a commit the next sync applies\n")
 	f.git(f.repo, "add", "notes.md")
-	f.git(f.repo, "-c", "commit.gpgsign=false", "commit", "-qm", "notes")
+	f.git(f.repo, "commit", "-qm", "notes")
 
 	f.write(f.home, ".config/aqt-rig/machine.yaml", machineYAML+"id: [\n")
 	f.expect(1, "--repo", f.repo, "sync")

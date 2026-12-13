@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -15,6 +16,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Aquitano/aqt-rig/internal/command"
@@ -50,6 +53,16 @@ var quietEnv = []string{
 	"GIT_ASKPASS=",
 	"GCM_INTERACTIVE=never",
 	"GIT_OPTIONAL_LOCKS=0",
+}
+
+// magicPathspecs lets the pathspec magic aqt-rig writes, such as :(literal), take effect, which a
+// global pathspec setting of the environment would turn off or refuse. git reads an empty value as
+// unset.
+var magicPathspecs = []string{
+	"GIT_LITERAL_PATHSPECS=",
+	"GIT_GLOB_PATHSPECS=",
+	"GIT_NOGLOB_PATHSPECS=",
+	"GIT_ICASE_PATHSPECS=",
 }
 
 type scaffold struct{}
@@ -92,10 +105,10 @@ func (r Repo) Scratch(ctx context.Context, dir string) (Repo, error) {
 }
 
 func (r Repo) run(ctx context.Context, args ...string) ([]byte, error) {
-	return r.runWith(ctx, timeout, nil, args...)
+	return r.runWith(ctx, timeout, nil, nil, args...)
 }
 
-func (r Repo) runWith(ctx context.Context, limit time.Duration, extra []string, args ...string) ([]byte, error) {
+func (r Repo) runWith(ctx context.Context, limit time.Duration, extra []string, input io.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", r.Dir, "--no-optional-locks"}, scoped(ctx), args)...)
@@ -103,10 +116,10 @@ func (r Repo) runWith(ctx context.Context, limit time.Duration, extra []string, 
 	if r.own || ctx.Value(scaffold{}) != nil {
 		inherited = withoutRepoLocation(inherited)
 	}
-	cmd.Env = append(append(append(inherited, quietEnv...), r.env...), extra...)
+	cmd.Env = slices.Concat(inherited, quietEnv, magicPathspecs, r.env, extra)
 	cmd.WaitDelay = command.OutputWait
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, &stdout, &stderr
 	err := cmd.Run()
 	if err == nil {
 		return stdout.Bytes(), nil
@@ -187,37 +200,6 @@ func Uncommitted(ctx context.Context, repo string) (map[string]bool, error) {
 		paths[c.Path] = true
 	}
 	return paths, nil
-}
-
-// NotCommitted lists the paths that are not tracked files equal to HEAD's, in the order given:
-// untracked ones, ignored ones included, and those with changes in the index or the working tree.
-func (r Repo) NotCommitted(ctx context.Context, paths []string) ([]string, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	args := []string{"ls-files", "-z", "--cached", "--"}
-	for _, p := range paths {
-		args = append(args, ":(literal)"+p)
-	}
-	out, err := r.run(ctx, args...)
-	if err != nil {
-		return nil, err
-	}
-	tracked := map[string]bool{}
-	for _, p := range splitZ(out) {
-		tracked[p] = true
-	}
-	changed, err := Uncommitted(ctx, r.Dir)
-	if err != nil {
-		return nil, err
-	}
-	var differ []string
-	for _, p := range paths {
-		if (!tracked[p] || changed[p]) && !slices.Contains(differ, p) {
-			differ = append(differ, p)
-		}
-	}
-	return differ, nil
 }
 
 // Head is the commit HEAD points at, or "" outside a repository and before the first commit.
@@ -338,13 +320,18 @@ type Upstream struct {
 // Upstream reads the upstream of branch. ok is false when it has none, or when it is a local
 // branch.
 func (r Repo) Upstream(ctx context.Context, branch string) (Upstream, bool, error) {
-	remote, err := r.config(ctx, "branch."+branch+".remote")
-	if err != nil || remote == "" || remote == "." {
+	out, err := r.run(ctx, "config", "--null", "--get-regexp", `^branch\..*\.(remote|merge)$`)
+	if err != nil && ExitCode(err) != 1 {
 		return Upstream{}, false, err
 	}
-	merge, err := r.config(ctx, "branch."+branch+".merge")
-	if err != nil || merge == "" {
-		return Upstream{}, false, err
+	config := map[string]string{}
+	for _, entry := range splitZ(out) {
+		key, value, _ := strings.Cut(entry, "\n")
+		config[key] = strings.TrimSpace(value)
+	}
+	remote, merge := config["branch."+branch+".remote"], config["branch."+branch+".merge"]
+	if remote == "" || remote == "." || merge == "" {
+		return Upstream{}, false, nil
 	}
 	tracking, err := r.text(ctx, "rev-parse", "--symbolic-full-name", branch+"@{upstream}")
 	if ExitCode(err) == 128 {
@@ -381,58 +368,95 @@ const (
 	Revert      Operation = "revert"
 )
 
-// InProgress names a merge, rebase, cherry-pick or revert that is in progress.
-func (r Repo) InProgress(ctx context.Context) (Operation, error) {
-	markers := []struct {
-		file string
-		op   Operation
-	}{
-		{"MERGE_HEAD", Merge},
-		{"rebase-merge", Rebase},
-		{"rebase-apply", Rebase},
-		{"CHERRY_PICK_HEAD", CherryPick},
-		{"REVERT_HEAD", Revert},
-	}
-	names := make([]string, len(markers))
-	for i, m := range markers {
-		names[i] = m.file
-	}
-	paths, err := r.gitPaths(ctx, names)
-	if err != nil {
-		return NoOperation, err
-	}
-	for i, m := range markers {
-		if _, err := os.Lstat(paths[i]); err == nil {
-			return m.op, nil
-		}
-	}
-	return NoOperation, nil
+// Checkout is what sync reads about a checkout before it touches it.
+type Checkout struct {
+	// Operation is the merge, rebase, cherry-pick or revert in progress, or NoOperation.
+	Operation Operation
+	// Branch is the branch HEAD is on, or "" for a detached HEAD.
+	Branch string
+	// Head is the commit HEAD points at, or "" before the first commit.
+	Head string
 }
 
-// gitPaths is the absolute path git uses for each name, asked in one call. A checkout path with a
-// line break splits that call's output, and then each name is asked on its own.
-func (r Repo) gitPaths(ctx context.Context, names []string) ([]string, error) {
+var markers = []struct {
+	file string
+	op   Operation
+}{
+	{"MERGE_HEAD", Merge},
+	{"rebase-merge", Rebase},
+	{"rebase-apply", Rebase},
+	{"CHERRY_PICK_HEAD", CherryPick},
+	{"REVERT_HEAD", Revert},
+}
+
+// Checkout reads the operation in progress, HEAD and the branch in two calls: one rev-parse, and
+// symbolic-ref, which names the branch before its first commit too.
+func (r Repo) Checkout(ctx context.Context) (Checkout, error) {
+	var queries [][]string
+	for _, m := range markers {
+		queries = append(queries, []string{"--git-path", m.file})
+	}
+	paths, head, err := r.gitPaths(ctx, true, queries...)
+	if err != nil {
+		return Checkout{}, err
+	}
+	branch, err := r.Branch(ctx)
+	if err != nil {
+		return Checkout{}, err
+	}
+	c := Checkout{Branch: branch, Head: head}
+	for i, m := range markers {
+		if _, err := os.Lstat(paths[i]); err == nil {
+			c.Operation = m.op
+			break
+		}
+	}
+	return c, nil
+}
+
+// gitPaths is the absolute path rev-parse gives for each query, such as --git-path hooks or
+// --git-common-dir, and with head the commit HEAD points at, "" before the first commit, asked in
+// one call. A checkout path with a line break splits that call's output, and then each is asked on
+// its own.
+func (r Repo) gitPaths(ctx context.Context, head bool, queries ...[]string) (paths []string, commit string, err error) {
 	args := []string{"rev-parse", "--path-format=absolute"}
-	for _, name := range names {
-		args = append(args, "--git-path", name)
+	for _, query := range queries {
+		args = append(args, query...)
+	}
+	lines := len(queries)
+	if head {
+		args = append(args, "--verify", "-q", "HEAD^{commit}")
+		lines++
 	}
 	out, err := r.run(ctx, args...)
-	if err != nil {
-		return nil, err
+	switch {
+	case head && ExitCode(err) == 1:
+		// --verify -q prints nothing and exits 1 for a HEAD without a commit.
+		lines--
+	case err != nil:
+		return nil, "", err
 	}
-	if paths := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n"); len(paths) == len(names) {
-		for i := range paths {
-			paths[i] = strings.TrimSuffix(paths[i], "\r")
+	if got := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n"); len(got) == lines {
+		for i := range got {
+			got[i] = strings.TrimSuffix(got[i], "\r")
 		}
-		return paths, nil
+		if lines > len(queries) {
+			commit = got[len(queries)]
+		}
+		return got[:len(queries)], commit, nil
 	}
-	paths := make([]string, len(names))
-	for i, name := range names {
-		if paths[i], err = r.text(ctx, "rev-parse", "--path-format=absolute", "--git-path", name); err != nil {
-			return nil, err
+	paths = make([]string, len(queries))
+	for i, query := range queries {
+		if paths[i], err = r.text(ctx, append([]string{"rev-parse", "--path-format=absolute"}, query...)...); err != nil {
+			return nil, "", err
 		}
 	}
-	return paths, nil
+	if head {
+		if commit, err = r.Resolve(ctx, "HEAD"); err != nil {
+			commit = ""
+		}
+	}
+	return paths, commit, nil
 }
 
 // Resolve turns a revision into a full commit hash.
@@ -440,8 +464,12 @@ func (r Repo) Resolve(ctx context.Context, rev string) (string, error) {
 	return r.text(ctx, "rev-parse", "-q", "--verify", "--end-of-options", rev+"^{commit}")
 }
 
-// AheadBehind counts the commits in local and not in upstream, and the other way round.
+// AheadBehind counts the commits in local and not in upstream, and the other way round, given as
+// commit ids.
 func (r Repo) AheadBehind(ctx context.Context, local, upstream string) (ahead, behind int, err error) {
+	if local == upstream {
+		return 0, 0, nil
+	}
 	out, err := r.text(ctx, "rev-list", "--left-right", "--count", "--end-of-options", local+"..."+upstream)
 	if err != nil {
 		return 0, 0, err
@@ -498,14 +526,13 @@ func (r Repo) Changes(ctx context.Context, from, to string) ([]TreeChange, error
 // Show reads a file as it is in a commit or tree. ok is false when there is no such file.
 func (r Repo) Show(ctx context.Context, rev, file string) (data []byte, ok bool, err error) {
 	object := rev + ":" + file
-	if _, err := r.run(ctx, "rev-parse", "-q", "--verify", "--end-of-options", object); err != nil {
-		if ExitCode(err) == 1 {
-			return nil, false, nil
-		}
-		return nil, false, err
+	if data, err = r.run(ctx, "cat-file", "blob", object); err == nil {
+		return data, true, nil
 	}
-	data, err = r.run(ctx, "cat-file", "blob", object)
-	return data, err == nil, err
+	if _, missing := r.run(ctx, "rev-parse", "-q", "--verify", "--end-of-options", object); ExitCode(missing) == 1 {
+		return nil, false, nil
+	}
+	return nil, false, err
 }
 
 // FoldersWith lists, as slash paths, the folders directly under dirs that hold a regular file
@@ -606,7 +633,7 @@ func (r Repo) Fetch(ctx context.Context, remote string) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.runWith(ctx, networkTimeout, extra, "fetch", "-q", "--no-recurse-submodules", "--end-of-options", remote)
+	_, err = r.runWith(ctx, networkTimeout, extra, nil, "fetch", "-q", "--no-recurse-submodules", "--end-of-options", remote)
 	return err
 }
 
@@ -616,7 +643,7 @@ func (r Repo) Push(ctx context.Context, remote, commit, ref string) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.runWith(ctx, networkTimeout, extra, "push", "-q", "--recurse-submodules=no", "--no-follow-tags", "--end-of-options", remote, commit+":"+ref)
+	_, err = r.runWith(ctx, networkTimeout, extra, nil, "push", "-q", "--recurse-submodules=no", "--no-follow-tags", "--end-of-options", remote, commit+":"+ref)
 	return err
 }
 
@@ -669,11 +696,24 @@ func Clone(ctx context.Context, url, dir string, terminal io.Reader, progress io
 	cmd.Env = env
 	cmd.WaitDelay = command.OutputWait
 	var stderr bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = terminal, progress, io.MultiWriter(progress, &stderr)
+	out := &lockedWriter{w: progress}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = terminal, out, io.MultiWriter(out, &stderr)
 	if err := cmd.Run(); err != nil {
 		return command.NewError("git", args, stderr.String(), err)
 	}
 	return nil
+}
+
+// lockedWriter lets the two goroutines that copy a command's output and errors write to one writer.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 // networkEnv makes the ssh that git starts fail instead of asking for a passphrase or about a
@@ -865,14 +905,14 @@ func (e TreeEntry) kind() string {
 	return "git mode " + e.Mode
 }
 
-// GitPath is the absolute path git uses for name in the clone's git folder, such as hooks, which
-// core.hooksPath moves. The name "." is the git folder that worktrees share.
-func (r Repo) GitPath(ctx context.Context, name string) (string, error) {
-	if name == "." {
-		return r.text(ctx, "rev-parse", "--path-format=absolute", "--git-common-dir")
+// HooksDir is the absolute folder git takes hooks from, which core.hooksPath moves, and the git
+// folder that worktrees share.
+func (r Repo) HooksDir(ctx context.Context) (hooks, common string, err error) {
+	paths, _, err := r.gitPaths(ctx, false, []string{"--git-path", "hooks"}, []string{"--git-common-dir"})
+	if err != nil {
+		return "", "", err
 	}
-	path, err := r.text(ctx, "rev-parse", "--path-format=absolute", "--git-path", name)
-	return filepath.Clean(path), err
+	return filepath.Clean(strings.TrimSpace(paths[0])), strings.TrimSpace(paths[1]), nil
 }
 
 // MergeBase is the best common ancestor of two commits, or "" when either does not exist or they
@@ -922,4 +962,275 @@ func (r Repo) InIndex(ctx context.Context, path string) (bool, error) {
 		return false, nil
 	}
 	return index != "", err
+}
+
+// Departure is how a file in the working tree departs from what HEAD holds at its path.
+type Departure string
+
+const (
+	NotInHead  Departure = "is not in HEAD"
+	NotAsHead  Departure = "differs from HEAD"
+	NotRegular Departure = "is not a regular file"
+)
+
+// Departed is an input, or a file under an input that is a folder, that is not what HEAD holds.
+// IgnoredBy is the rule that hides a file HEAD does not hold from git add, else nil.
+type Departed struct {
+	File      string
+	How       Departure
+	IgnoredBy *Ignore
+}
+
+// Ignore is the rule that makes git ignore a path: the file that holds it, as git names it, its
+// line and its pattern.
+type Ignore struct {
+	Source  string
+	Line    int
+	Pattern string
+}
+
+func (i Ignore) String() string {
+	return fmt.Sprintf("%s:%d (%s)", i.Source, i.Line, i.Pattern)
+}
+
+// Unignored is a file on disk that git tracks, named as the index spells it, or that the ignore
+// rules do not hide from git add.
+type Unignored struct {
+	Path    string
+	Tracked bool
+}
+
+// Unignored lists the files on disk that are one of paths, slash paths relative to Dir compared
+// without regard to case, and that git tracks or would add.
+func (r Repo) Unignored(ctx context.Context, paths []string) ([]Unignored, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	args := []string{"ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--"}
+	for _, path := range paths {
+		args = append(args, ":(literal,icase)"+path)
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var found []Unignored
+	for _, entry := range splitZ(out) {
+		tag, path, _ := strings.Cut(entry, " ")
+		// An unmerged file is listed once per stage, and a folder of that name by its files.
+		named := slices.ContainsFunc(paths, func(p string) bool { return strings.EqualFold(p, path) })
+		listed := slices.ContainsFunc(found, func(u Unignored) bool { return u.Path == path })
+		if _, err := os.Lstat(filepath.Join(r.Dir, filepath.FromSlash(path))); named && !listed && err == nil {
+			found = append(found, Unignored{Path: path, Tracked: tag != "?"})
+		}
+	}
+	return found, nil
+}
+
+// Ignores says whether git's ignore rules hide path, a slash path relative to Dir that need not
+// exist. A tracked path is never hidden.
+func (r Repo) Ignores(ctx context.Context, path string) (bool, error) {
+	_, err := r.run(ctx, "check-ignore", "-q", "--", path)
+	switch {
+	case err == nil:
+		return true, nil
+	case ExitCode(err) == 1:
+		return false, nil
+	}
+	return false, err
+}
+
+// ignoreRules maps each of paths, slash paths relative to Dir, that the ignore rules hide from git
+// add to the rule that hides it. A tracked path is never ignored.
+func (r Repo) ignoreRules(ctx context.Context, paths []string) (map[string]Ignore, error) {
+	ignores := map[string]Ignore{}
+	if len(paths) == 0 {
+		return ignores, nil
+	}
+	input := strings.Join(paths, "\x00") + "\x00"
+	out, err := r.runWith(ctx, timeout, nil, strings.NewReader(input), "check-ignore", "--verbose", "-z", "--stdin")
+	if err != nil && ExitCode(err) != 1 {
+		return nil, err
+	}
+	fields := splitZ(out)
+	for i := 0; i+3 < len(fields); i += 4 {
+		line, err := strconv.Atoi(fields[i+1])
+		if err != nil {
+			return nil, fmt.Errorf("git check-ignore: line %q: %w", fields[i+1], err)
+		}
+		if pattern := fields[i+2]; !strings.HasPrefix(pattern, "!") {
+			ignores[fields[i+3]] = Ignore{Source: fields[i], Line: line, Pattern: pattern}
+		}
+	}
+	return ignores, nil
+}
+
+// Departures compares each file, a slash path relative to Dir, with HEAD by content: git's blob id
+// of the file on disk against the one in HEAD's tree. A folder is compared file by file: the
+// regular files under it on disk against those HEAD's tree holds under it. Ignore rules, index
+// flags and a repo nested in Dir do not change the answer. A file that equals HEAD, or that
+// neither disk nor HEAD holds, is missing from the result.
+func (r Repo) Departures(ctx context.Context, files []string) ([]Departed, error) {
+	var departed []Departed
+	var regular []string
+	onDisk := map[string]bool{}
+	for _, file := range files {
+		found, other, err := r.onDisk(file)
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range other {
+			departed = append(departed, Departed{File: path, How: NotRegular})
+		}
+		regular = append(regular, found...)
+		for _, path := range slices.Concat(found, other) {
+			onDisk[path] = true
+		}
+	}
+	head, err := r.headBlobs(ctx, files)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := r.blobIDs(ctx, regular)
+	if err != nil {
+		return nil, err
+	}
+	for i, file := range regular {
+		switch id, ok := head[file]; {
+		case !ok:
+			departed = append(departed, Departed{File: file, How: NotInHead})
+		case id != ids[i]:
+			departed = append(departed, Departed{File: file, How: NotAsHead})
+		}
+	}
+	for _, file := range slices.Sorted(maps.Keys(head)) {
+		if !onDisk[file] {
+			departed = append(departed, Departed{File: file, How: NotAsHead})
+		}
+	}
+	r.nameIgnoreRules(ctx, files, departed)
+	return departed, nil
+}
+
+// nameIgnoreRules sets the rule that ignores each file of departed that HEAD does not hold, of
+// the files at or under files that git lists as ignored and untracked. The rules only word a
+// message, so a git that fails names none.
+func (r Repo) nameIgnoreRules(ctx context.Context, files []string, departed []Departed) {
+	if !slices.ContainsFunc(departed, func(d Departed) bool { return d.How == NotInHead }) {
+		return
+	}
+	args := []string{"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"}
+	for _, file := range files {
+		args = append(args, ":(literal)"+file)
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return
+	}
+	rules, err := r.ignoreRules(ctx, splitZ(out))
+	if err != nil {
+		return
+	}
+	for i, d := range departed {
+		if rule, ok := rules[d.File]; ok && d.How == NotInHead {
+			departed[i].IgnoredBy = &rule
+		}
+	}
+}
+
+// onDisk lists what file, a slash path relative to Dir, holds on disk: the regular files at or
+// under it, and the paths there that are neither a regular file nor a folder. A file that does
+// not exist, also because a folder on its way is a file, holds nothing.
+func (r Repo) onDisk(file string) (regular, other []string, err error) {
+	err = filepath.WalkDir(filepath.Join(r.Dir, filepath.FromSlash(file)), func(path string, entry fs.DirEntry, err error) error {
+		rel, relErr := filepath.Rel(r.Dir, path)
+		switch rel = filepath.ToSlash(rel); {
+		case (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) && rel == file:
+		case err != nil:
+			return err
+		case relErr != nil:
+			return relErr
+		case entry.IsDir():
+		case !entry.Type().IsRegular():
+			other = append(other, rel)
+		default:
+			regular = append(regular, rel)
+		}
+		return nil
+	})
+	return regular, other, err
+}
+
+// headBlobs maps each of files that HEAD holds, and each file HEAD holds under one that is a
+// folder, to its blob id, or to "" when HEAD holds it as something other than a regular file.
+// Before the first commit HEAD holds nothing.
+func (r Repo) headBlobs(ctx context.Context, files []string) (map[string]string, error) {
+	head := map[string]string{}
+	if len(files) == 0 {
+		return head, nil
+	}
+	args := []string{"ls-tree", "-r", "-z", "--end-of-options", "HEAD", "--"}
+	for _, file := range files {
+		args = append(args, ":(literal)"+file)
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil && Head(ctx, r.Dir) == "" {
+		return head, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range splitZ(out) {
+		info, file, _ := strings.Cut(entry, "\t")
+		head[file] = ""
+		if fields := strings.Fields(info); len(fields) == 3 && (fields[0] == "100644" || fields[0] == "100755") {
+			head[file] = fields[2]
+		}
+	}
+	return head, nil
+}
+
+// blobIDs are the ids git would give files on disk if it stored them now, filters included.
+func (r Repo) blobIDs(ctx context.Context, files []string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	// hash-object reads --stdin-paths relative to the worktree root even with -C.
+	dir, err := filepath.Abs(r.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("locate the config folder: %w", err)
+	}
+	var input strings.Builder
+	for _, file := range files {
+		input.WriteString(quoted(filepath.ToSlash(filepath.Join(dir, file))) + "\n")
+	}
+	out, err := r.runWith(ctx, timeout, nil, strings.NewReader(input.String()), "hash-object", "--stdin-paths")
+	if err != nil {
+		return nil, err
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) != len(files) {
+		return nil, fmt.Errorf("git hash-object: %d ids for %d files", len(ids), len(files))
+	}
+	return ids, nil
+}
+
+// quoted is a path in the quoting git reads from standard input. Left bare, a path that starts
+// with a double quote is read as a quoted one and a path that ends in a carriage return loses it.
+func quoted(path string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := range len(path) {
+		switch c := path[i]; {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c < 0x20 || c >= 0x7f:
+			fmt.Fprintf(&b, "\\%03o", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }

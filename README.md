@@ -12,6 +12,7 @@
 <p align="center">
   <a href="docs/spec.md">Spec</a> ·
   <a href="examples/config-repo">Example config</a> ·
+  <a href="hub">Argus</a> ·
   <a href="skills/aqt-rig/SKILL.md">Agent skill</a>
 </p>
 
@@ -22,24 +23,30 @@ Start a config repository from the [example](examples/config-repo), push it to a
 ```sh
 aqt-rig new ~/.dotfiles
 cd ~/.dotfiles
+aqt-rig validate
+aqt-rig plan lin
 git add -A && git commit -m "Start from the aqt-rig example"
 git remote add origin <git-url> && git push -u origin main
 aqt-rig init
 ```
 
-Inside the repo's folder, or any folder below it, every command works on that repo. `--repo` or `AQT_RIG_REPO` names another. On a single machine the remote can wait: without one, the repo is local only, and sync commits own skills and applies without fetching or pushing. Every other machine clones it with `init`. `init` clones the repo, runs install steps, renders templates, links dotfiles and agent skills, and registers an hourly timer.
+Inside the repo's folder, or any folder below it, every command works on that repo. `--repo` or `AQT_RIG_REPO` names another. On a single machine the remote can wait: without one, the repo is local only, and sync commits own skills and applies without fetching or pushing. Every other machine clones it with `init`. `init` clones the repo, runs install steps, writes generated files, links dotfiles and agent skills, and registers an hourly timer.
 
 <p align="center">
-  <img src="docs/assets/commands.svg" alt="The main aqt-rig commands: new starts a config repo from the example, init clones the repo and sets the machine up, apply installs tools, renders templates and links dotfiles and skills, sync pulls, pushes your skills and applies every hour, status shows what the machine is missing or stuck on, diff compares generated files with their templates, upgrade updates mise and Homebrew tools within their pins, and secret keeps shared secrets encrypted and typed." width="100%">
+  <img src="docs/assets/commands.svg" alt="The main aqt-rig commands: new starts a config repo from the example, init clones the repo and sets the machine up, apply installs tools, writes generated files and links dotfiles and skills, sync pulls, pushes your skills and applies every hour, status shows what the machine is missing or stuck on, diff compares generated files with what the profile wants, upgrade updates mise and Homebrew tools within their pins, and validate lists every problem in the config with its line." width="100%">
 </p>
 
 ---
 
-- **Write the config in TypeScript, with types.** `rig.ts` declares profiles from modules you define once and reuse: links, generated files and install steps, with paths relative to each module's file. `aqt-rig build` runs it in a JavaScript engine built into aqt-rig, so no machine needs Node to build or apply, and writes the result to `.rig/rig.lock.yaml`, which every other command reads. The lock file stays out of git: each machine's sync builds its own, so two machines' config edits merge as plain TypeScript. An optional pre-push hook refuses a push whose `rig.ts` does not build or builds a config with problems. The types reject unknown keys, OS names, template values the schema does not declare, and link or template sources that are not files of the module's folder, up to three levels below it, fewer in a large folder; `validate` checks the rest.
-- **Set up every machine from one git repository.** Each profile picks an OS and an ordered list of modules. `aqt-rig` runs bash install steps, renders templates with values from a [Varlock](https://varlock.dev) schema, links dotfiles into your home folder, and links skills into `~/.claude/skills`, `~/.agents/skills`, or any other agent folder the `skills` block declares.
+- **Write the config in TypeScript.** A module is a function that takes a machine. In `rig.ts`, `profile("linux", base, codingAgents)` calls both functions on the same machine, in order. The editor knows which files you can link, which variables you declared and which calls your OS supports. The built-in engine runs the config without Node. `aqt-rig validate` checks the types with a pinned compiler when you have a `tsconfig.json` and the compiler is installed.
+- **Set up every machine from one git repository.** Each profile picks an OS and an ordered list of modules. `aqt-rig` runs install steps, sets keys in JSON and TOML files, writes INI, git config and text files whole, with values from a [Varlock](https://varlock.dev) schema, links dotfiles into your home folder, and links skills into `~/.claude/skills`, `~/.agents/skills`, or any other folder a profile declares with `m.skills`.
+- **Set up your coding agents in one call.** `agents(m, { instructions, for: { claude: {}, codex: {} }, skills, mcp, gateway })` links each agent's instructions and skills and writes its MCP servers, gateway and settings into its own files. The module is one record per agent, and the repo holds it as its own copy in `lib/agents/`: `aqt-rig new` writes it, `aqt-rig module add agents` copies it into an older repo, and `aqt-rig module outdated` and `aqt-rig module update` keep it in step with later releases. A release never changes a repo's copy.
 - **Edit a skill once and get it on every machine.** Every hour, `aqt-rig sync` commits own skills untouched for 10 minutes, fetches remote changes, pushes when only own skills changed, and applies updates.
-- **Keep app edits to generated JSON files.** Desktop apps rewrite their own settings files. `aqt-rig apply` merges JSON key by key against the last rendered base so template updates keep what the app changed.
+- **Set the keys you care about, and let apps keep the rest.** Apps rewrite their own settings files. `m.json` and `m.toml` set single keys, and `aqt-rig apply` decides each key on its own: it writes a key the file does not hold, keeps one an app changed and says so, and never touches the app's other keys. A TOML file keeps its comments and layout. JSON has no comments, so a JSON file that changes is written again with two-space indentation and its keys in their order. On a machine where the file already exists, the first apply only adds the profile's keys. `aqt-rig diff` shows key by key what apply would write and what it keeps. `m.ini` and `m.gitconfig` write the whole file from their keys, as `m.text` does: on a machine that already has a `~/.npmrc`, apply keeps it and asks at a terminal whether to replace it, keeping the old one to give back when the line goes.
+- **Change a linked file on one machine and get it on the others.** `m.link("~/.config/starship.toml", "base/starship.toml", { sync: true })` makes sync commit an edit of the linked file once it has been quiet for 10 minutes, and push it. When two machines change the same lines, sync stops at the conflict and overwrites nothing.
+- **Delete a line to undo it.** aqt-rig remembers what each key, text file and link held before it first wrote there. When you remove a line from `rig.ts`, its `m.when` stops holding, or the machine takes another profile, the next apply or sync gives that back: the old value returns, a key or file it created goes, and a real file a link replaced moves back. A value an app changed since aqt-rig wrote it stays. At a terminal, `apply` asks once before it replaces a key or file you already had, and keeps the old value to give back later. The records hold real values, so they stay in the state folder with mode 600 and never appear in output.
 - **Never wake up to a broken git tree.** `aqt-rig sync` tests merges in memory with `git merge-tree --write-tree`, never stashes, and never resolves conflicts for you. When two machines edit the same skill, sync leaves the tree alone, records the files, and exits 3.
+- **Run one aqt-rig release on every machine.** `rig: "0.6.0"` in `rig.yaml` names the release that applies the repo, and `rig: ">=0.6.0"` the lowest one. A machine on a release the pin does not allow holds sync and apply, keeps its skill commits local, and says which release to install. `aqt-rig pin` writes the key, and `aqt-rig new` pins the release that ran it.
 - **Upgrade tools on a schedule instead of by memory.** Once a week by default, the scheduled sync runs `mise upgrade --yes` and `brew upgrade --formula` within their declared version bounds. Pin a full version in mise or run `brew pin` to hold a tool.
 
 ```sh
@@ -48,36 +55,75 @@ go install github.com/Aquitano/aqt-rig/cmd/aqt-rig@latest
 
 Installing from source requires Go 1.27 or later. Release archives for Linux, macOS, and Windows on amd64 and arm64 will also install with `mise use -g --pin github:Aquitano/aqt-rig@latest`.
 
+## Try a change across machines
+
+The [starter profiles](examples/config-repo/rig.ts) share their modules. Windows gives the agent a longer shell timeout.
+
+```ts
+import { profile, rig } from "aqt-rig";
+import { base } from "./modules/base.ts";
+import { codingAgents } from "./modules/agents.ts";
+
+export default rig({
+  profiles: {
+    lin: profile("linux", base, codingAgents),
+    mac: profile("mac", base, codingAgents),
+    win: profile("windows", (m) => base(m, { bashTimeoutMs: 600_000 }), codingAgents),
+  },
+  default: { linux: "lin", mac: "mac", windows: "win" },
+});
+```
+
+Run `aqt-rig plan win --from lin` on any OS. It shows the timeout change and the Windows Git setting. It leaves `env.GIT_EMAIL` as a reference and skips every step, including its check. Use `aqt-rig apply --dry-run` to see what would change on the current machine.
+
+To vary settings within one profile, pass modules to `m.match(m.arch, { amd64: x64Tools, arm64: armTools })`. It also accepts a public string enum from `.env.schema`. Add an option and TypeScript tells you which cases are missing. See [Matching a machine value](docs/spec.md#matching-a-machine-value).
+
+For a separate work email, run `aqt-rig module add git` and `aqt-rig env add WORK_EMAIL --public`. In `modules/base.ts`, import `gitIdentities` from `"../lib/git/index.ts"` and `env` from `"aqt-rig"`. Call it after the default Git settings.
+
+```ts
+gitIdentities(m, { work: { under: "~/work", email: env.WORK_EMAIL } });
+```
+
+After `apply`, Git uses the work email for repositories under `~/work`. Other repositories keep the default. See [Git identities](docs/spec.md#git-identities) for nested folders and signing keys.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `aqt-rig new [<dir>]` | Asks a few questions, each with a flag and a default, writes the example config repo into an empty folder, builds its lock file, and runs `git init`. |
-| `aqt-rig build` | Runs `rig.ts`, writes `.rig/rig.lock.yaml`, and lists the problems `validate` finds without Varlock. |
-| `aqt-rig init [<git-url>]` | Clones the repo if missing, offers to download Varlock, sops and Node and to connect 1Password when needed, applies the profile, and turns the timer on. |
-| `aqt-rig tools [--install-tools ask\|auto\|never]` | Downloads the Varlock, sops and Node the repo needs into the state folder, and applies nothing. |
-| `aqt-rig apply [--dry-run]` | Runs install steps, links files and skills, runs after-link steps, then renders templates. |
-| `aqt-rig sync [--dry-run]` | Commits quiet own skills, pulls remote changes, pushes own skills, and applies. |
-| `aqt-rig status [--json \| --brief]` | Prints local state without fetching. |
-| `aqt-rig diff [<file>] [--exit-code]` | Compares generated files with their templates. Files with sensitive values show no diff. |
+| `aqt-rig new [<dir>]` | Asks a few questions, each with a flag and a default, writes the example config repo into an empty folder, builds its plan, and runs `git init`. |
+| `aqt-rig init [<git-url>]` | Clones the repo if missing, offers to download Varlock, TypeScript and Node when needed, applies the profile, and turns the timer on. |
+| `aqt-rig tools [--install-tools ask\|auto\|never]` | Downloads the Varlock, TypeScript and Node the repo needs into the state folder, and applies nothing. |
+| `aqt-rig apply [--dry-run]` | Makes each link, file and step in the order `rig.ts` declares them, then links skills. |
+| `aqt-rig why <path>` | Says which line of `rig.ts` declared a path, and where each value in it comes from. |
+| `aqt-rig sync [--dry-run]` | Commits quiet own skills and linked files marked `sync: true`, pulls remote changes, pushes them, and applies. |
+| `aqt-rig status` | Prints local state without fetching. |
+| `aqt-rig diff [<file>] [--exit-code]` | Compares generated files with what the profile wants. Git and npm file contents stay hidden by default. `--show-content` shows one named file unless aqt-rig marked it sensitive. |
 | `aqt-rig upgrade [--dry-run]` | Upgrades mise tools and Homebrew formulae within the versions their files allow. |
 | `aqt-rig timer on\|off` | Registers or removes the `aqt-rig-sync` job on systemd, launchd, or Task Scheduler. |
-| `aqt-rig validate [--json]` | Lists every problem in the config as `file:line: message`, and runs nothing. |
-| `aqt-rig secret key\|allow\|set\|check` | Keeps shared secrets encrypted in the repo with SOPS, typed by a Varlock schema. |
-| `aqt-rig secret connect` | Connects this checkout to its configured 1Password vault, or replaces its service-account token. |
+| `aqt-rig validate` | Lists problems with their file and line, writes the editor types and checks the project with TypeScript. |
+| `aqt-rig env add <NAME> [--public]` | Declares one variable. It is sensitive unless you pass `--public`. Enter its value when `apply` asks at a terminal. |
+| `aqt-rig profiles` | Lists the profiles `rig.ts` declares and the default for each OS. |
+| `aqt-rig plan <profile> [--from <profile>]` | Lists the calls and their source lines or compares two profiles. Add `--exit-code` to a comparison to exit with 3 when the calls differ. |
+| `aqt-rig pin [--min] [<version>] [--dry-run]` | Writes the aqt-rig release every machine applies the repo with into `rig.yaml`, or with `--min` the lowest one, after checking that GitHub has that release. A machine on a release the pin does not allow holds its sync and apply until it has one that it allows. |
+| `aqt-rig module add <module>` | Copies a module of aqt-rig's library, such as `agents`, into `lib/` of the repo, points the repo's imports at the copy, and records it in `lib/modules.json`. A repo uses a module only through such a copy. |
+| `aqt-rig module update [<module>...]` | Updates a copy the repo has not edited to the module this release ships and prints how each profile's plan changes, running no step. An edited copy gets a diff and stays as it is. |
+| `aqt-rig module outdated` | Says for each copied module whether it is current, behind, edited, edited and behind, or unknown to this release. |
+| `aqt-rig skill install [--global \| --local]` | Writes the embedded aqt-rig agent skill globally (`~/.claude/skills` and `~/.agents/skills`) or into the config repo's shared skills folder. |
+| `aqt-rig skill print [<file>]` | Writes the embedded aqt-rig agent skill, or one of its reference files, to standard output. |
 
-For 1Password, choose it in `aqt-rig new` and give an existing field's `op://` reference to test the connection. Create a read-only service account for the intended vault, then paste its token at the hidden `init` prompt on each machine. Keep only the references in Git. For automation, `init --install-tools=auto` downloads the pinned Varlock without prompting; pass the token through the scheduled job's credential environment as `OP_SERVICE_ACCOUNT_TOKEN`. See [the secrets spec](docs/spec.md#aqt-rig-secret).
+Every command takes `--json` and then prints one JSON document for programs: `status`, `validate` and `why` their own, every other command its lines, its exit code and, where it has one, its result. See [JSON output](docs/spec.md#json-output).
 
-Add `aqt-rig status --brief` to your shell profile. It prints nothing while the machine is healthy and prints one line when a sync stops, an apply fails, or a problem lasts three sync intervals.
+aqt-rig reads every value through [Varlock](https://varlock.dev). Secrets come from wherever `.env.schema` tells Varlock to read them: one of Varlock's plugins, such as 1Password, or a command such as `sops` through `exec()`. You run `sops`, `age-keygen` or `op` yourself. For 1Password, the timer's runs need a service-account token they can read without a person. See [Values](docs/spec.md#values).
 
 ## Setup with a coding agent
+
+Install the embedded agent skill globally with `aqt-rig skill install --global`, or into your config repository with `aqt-rig skill install --local` (`aqt-rig new` does the local install by default). An agent can also read the skill without installing by running `aqt-rig skill print`.
 
 Paste this prompt into Claude Code, Codex, or another coding agent:
 
 ```text
-Read skills/aqt-rig/SKILL.md from github.com/Aquitano/aqt-rig and run
-`aqt-rig status --json`. If this machine is not set up yet, read
-docs/spec.md and examples/config-repo, then help me build a config
+Run `aqt-rig skill print` if the aqt-rig skill is not installed yet, then run
+`aqt-rig status --json`. If this machine is not set up yet, help me build a config
 repository and run `aqt-rig apply --dry-run` before changing anything.
 If a sync stopped, follow the skill to inspect the reason and resolve any
 conflict without rebasing or force-pushing.
@@ -85,9 +131,12 @@ conflict without rebasing or force-pushing.
 
 ## Learn more
 
-- [Spec](docs/spec.md) holds every rule: `rig.ts` and `rig.yaml`, templates, the scheduler, sync states, and exit codes.
-- [Example config](examples/config-repo) is a starter repository in TypeScript with Linux, macOS, and Windows profiles, a template, and two skills.
-- [Agent skill](skills/aqt-rig/SKILL.md) teaches a coding agent to read `aqt-rig status --json` and handle each sync state.
+Upgrading from 0.5.0? Follow the [0.6.0 migration steps](docs/releases/v0.6.0.md#upgrading-from-050) before changing the version pin.
+
+- [Spec](docs/spec.md) holds every rule: `rig.ts` and `rig.yaml`, generated files, the scheduler, sync states, and exit codes.
+- [Example config](examples/config-repo) is a starter repository in TypeScript with Linux, macOS, and Windows profiles, generated files, a step, and two skills.
+- [Argus](hub) is an optional self-hosted dashboard for rig reports, machine telemetry, named build jobs, and agent config reviews. It includes a sample fleet and a local trial.
+- [Agent skill](skills/aqt-rig/SKILL.md) teaches a coding agent to read `aqt-rig status --json` and act on each code, with a reference file per topic beside it.
 
 ## License
 

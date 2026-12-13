@@ -2,11 +2,15 @@
 package state
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Aquitano/aqt-rig/internal/lock"
@@ -27,6 +31,36 @@ type State struct {
 	Report *ReportResult `json:"report,omitempty"`
 	// Extensions is the install of the repo's extensions, which is nil when none is installed.
 	Extensions *Extensions `json:"extensions,omitempty"`
+	// Unchanged is, by step name, the hash an unchanged() check found when the step last
+	// succeeded.
+	Unchanged map[string]string `json:"unchanged,omitempty"`
+	// Installed are the steps with an undo whose run aqt-rig ran here, in the order it first ran
+	// them.
+	Installed []InstalledStep `json:"installed,omitempty"`
+}
+
+// InstalledStep is a step whose run aqt-rig ran here and succeeded, with the undo it declares as
+// built for this machine and the profile that declared it. The undo runs once the step is no
+// longer declared for the machine. Run, Undo and Env tell whether a step of another name in the
+// same profile, or of the same name in another profile, is the same step.
+type InstalledStep struct {
+	Name    string  `json:"name"`
+	Profile string  `json:"profile"`
+	Run     Command `json:"run"`
+	Undo    Command `json:"undo"`
+	// Check is the step's check when its text is all it reads, which tells after a failed undo
+	// whether what the step installed is already gone; nil for an unchanged() or script() check.
+	Check *Command          `json:"check,omitempty"`
+	Env   map[string]string `json:"env,omitempty"`
+	// Released says the machine left the record's profile and the step did not move to the new
+	// one, so its undo is owed. Such a record never moves, however a step changes later.
+	Released bool `json:"released,omitempty"`
+}
+
+// Command is a command as rig.ts built it: its kind, such as shell or script, and its text.
+type Command struct {
+	Kind string `json:"kind"`
+	Arg  string `json:"arg"`
 }
 
 // Extensions is the commit whose extensions are installed, and the extensions that failed in
@@ -58,12 +92,16 @@ type ReportResult struct {
 type SkillLayout struct {
 	Source string   `json:"source"`
 	Dirs   []string `json:"dirs"`
+	// Selected are the skills each folder got, by folder, which a run that holds back keeps to.
+	Selected map[string][]string `json:"selected,omitempty"`
 }
 
-// Link is a link in the home folder that aqt-rig made. Both paths are absolute.
+// Link is a link in the home folder that aqt-rig made. Every path is absolute. MovedTo is where
+// the real file or folder that was there went, which removing the link moves back.
 type Link struct {
-	Path   string `json:"path"`
-	Source string `json:"source"`
+	Path    string `json:"path"`
+	Source  string `json:"source"`
+	MovedTo string `json:"moved_to,omitempty"`
 }
 
 // LinkPaths are the home folder paths of the links apply made.
@@ -90,16 +128,31 @@ type ApplyResult struct {
 	Changes Changes `json:"changes,omitzero"`
 	// Failed names what failed: steps, files, links, skills.
 	Failed []string `json:"failed,omitempty"`
-	// HeldBack lists the uncommitted files that made an unattended apply hold back.
+	// HeldBack lists the inputs, not what HEAD holds, that made an unattended apply hold back.
 	HeldBack []string `json:"held_back,omitempty"`
+	// HeldBackSince is the first run of the current series of runs that held back.
+	HeldBackSince time.Time `json:"held_back_since,omitzero"`
 	// Waiting names the generated files that wait for values, which no commit may bring.
 	Waiting []string `json:"waiting,omitempty"`
 	// InTheWay lists the absolute paths of links and generated files the run left in the way.
 	InTheWay []string `json:"in_the_way,omitempty"`
+	// UndoWaiting names the released steps whose undo an unattended run left for apply run by
+	// hand. It is not a reason for sync to apply again.
+	UndoWaiting []string `json:"undo_waiting,omitempty"`
 	// Error is why the run stopped before it finished.
 	Error string `json:"error,omitempty"`
-	// Stale is why an unattended apply held back on a lock file it could not build.
-	Stale string `json:"stale,omitempty"`
+}
+
+// SaveApply saves how an apply ended. A run that holds back after one that held back continues
+// its series, so the series counts from its first run.
+func (s *State) SaveApply(result *ApplyResult) {
+	if len(result.HeldBack) > 0 {
+		result.HeldBackSince = result.At
+		if last := s.Apply; last != nil && len(last.HeldBack) > 0 {
+			result.HeldBackSince = cmp.Or(last.HeldBackSince, last.At)
+		}
+	}
+	s.Apply = result
 }
 
 // Changes is what an apply changed on the machine, by kind, in the order it ran. Each names
@@ -112,26 +165,19 @@ type Changes struct {
 	Files  []FileChange  `json:"files,omitempty"`
 }
 
-// StepPhase is when a step runs: before the links or after them.
-type StepPhase string
-
-const (
-	InstallPhase   StepPhase = "install"
-	AfterLinkPhase StepPhase = "after-link"
-)
-
 // StepOutcome is how a step whose check failed ended.
 type StepOutcome string
 
 const (
 	StepInstalled StepOutcome = "installed"
 	StepFailed    StepOutcome = "failed"
+	// StepUndone is a step no longer declared whose undo ran and succeeded.
+	StepUndone StepOutcome = "undone"
 )
 
-// StepChange is a step that ran because its check failed.
+// StepChange is a step that ran because its check failed, or whose undo ran.
 type StepChange struct {
 	Name       string      `json:"name"`
-	Phase      StepPhase   `json:"phase"`
 	Outcome    StepOutcome `json:"outcome"`
 	DurationMS int64       `json:"duration_ms"`
 }
@@ -186,6 +232,12 @@ const (
 	// FileLinkReplaced is a link at the target that became a real file with the content it
 	// pointed to.
 	FileLinkReplaced FileAction = "link-replaced"
+	// FileGaveBack is a file where aqt-rig gave back what was there before it, and wrote nothing
+	// else.
+	FileGaveBack FileAction = "gave-back"
+	// FileRemoved is a file aqt-rig created that it removed again, since no line declares it here
+	// any more: a text file or one written key by key.
+	FileRemoved FileAction = "removed"
 	// FileSetAside is a folder in the way moved aside for a write that then failed.
 	FileSetAside FileAction = "set-aside"
 )
@@ -224,7 +276,9 @@ const (
 	ReasonFetchFailed ReasonCode = "fetch-failed"
 	ReasonConflict    ReasonCode = "conflict"
 	// ReasonRefused is git refusing to update the checkout, such as a local file in the way.
-	ReasonRefused    ReasonCode = "update-refused"
+	ReasonRefused ReasonCode = "update-refused"
+	// ReasonRigVersion is a rig.yaml that pins an aqt-rig release other than the one that ran.
+	ReasonRigVersion ReasonCode = "rig-version"
 	ReasonPushFailed ReasonCode = "push-failed"
 	// ReasonUnfinished is a run that did not finish: it was interrupted, or it was cut off and
 	// never saved how it ended.
@@ -267,9 +321,11 @@ type Waiting struct {
 	Why  WaitReason `json:"why"`
 }
 
-// Commit is a commit sync made of one own skill. Hash is empty in a dry run.
+// Commit is a commit sync made of one own skill, or of one repo file a call marks with sync:
+// true, by its slash path. Hash is empty in a dry run.
 type Commit struct {
-	Skill string `json:"skill"`
+	Skill string `json:"skill,omitempty"`
+	File  string `json:"file,omitempty"`
 	Hash  string `json:"hash,omitempty"`
 }
 
@@ -298,6 +354,10 @@ type SyncResult struct {
 	HeldBy []string `json:"held_by,omitempty"`
 	// LocalOnly is a run in a repo without a remote, which neither fetches nor pushes.
 	LocalOnly bool `json:"local_only,omitempty"`
+	// WantedRelease is the aqt-rig release a run held for: the one the commit it would move to
+	// pins. It stays through runs that stop before they check a pin, and that release has to run
+	// the next sync until one gets past it.
+	WantedRelease string `json:"wanted_release,omitempty"`
 	// Apply is what apply reported, when it ran.
 	Apply *ApplyResult `json:"apply,omitempty"`
 }
@@ -319,7 +379,7 @@ func (r *SyncRecord) Start(at time.Time) {
 	if r.FirstAttemptAt.IsZero() {
 		r.FirstAttemptAt = at
 	}
-	r.Last = SyncResult{State: SyncError, At: at, Reason: &Reason{
+	r.Last = SyncResult{State: SyncError, At: at, WantedRelease: r.Last.WantedRelease, Reason: &Reason{
 		Code:    ReasonUnfinished,
 		Message: "a sync started at " + at.Format(time.RFC3339) + " and has not finished; if none is running, it was cut off",
 	}}
@@ -440,48 +500,118 @@ func (s Store) Save(st State) error {
 	return WriteFile(s.file(), append(data, '\n'))
 }
 
-// Base is the text a generated file rendered to last time, and whether there is one.
-func (s Store) Base(name string) (string, bool, error) {
-	data, err := os.ReadFile(s.basePath(name))
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return string(data), true, nil
+// StoreRecords is what aqt-rig remembers of one store of the undo store: a record per address it
+// manages, with the target and format they were made for. The values are real, secrets included,
+// since giving back needs them, so they stay in the state folder with mode 600 and are never
+// printed.
+type StoreRecords struct {
+	Target string `json:"target"`
+	Format string `json:"format"`
+	// Secret marks the store: a run wrote a value that comes from a secret into it, or was about
+	// to. An app may have moved the value anywhere in the store since, so the mark stays until the
+	// store is gone.
+	Secret bool `json:"secret,omitempty"`
+	// Created is the record of the store itself: it did not exist before aqt-rig first wrote it,
+	// so it goes when everything aqt-rig wrote is given back and nothing else is in it.
+	Created bool `json:"created,omitempty"`
+	// MovedTo is where a folder in the way went when a yes replaced it with the file. It moves
+	// back once the file is given back, and the records stay until it has.
+	MovedTo string   `json:"moved_to,omitempty"`
+	Records []Record `json:"records"`
 }
 
-// SetBase remembers what a generated file rendered to, which may hold secrets, and whether that
-// rendering used a secret value.
-func (s Store) SetBase(name, text string, secret bool) error {
-	marker := s.secretPath(name)
-	if secret {
-		if err := WriteFile(marker, nil); err != nil {
+// Record is what an address held before aqt-rig first changed it and what aqt-rig last wrote or
+// found there, each in the typed form of internal/doc, or empty for nothing, and the profile that
+// last declared it.
+type Record struct {
+	Address []string        `json:"address"`
+	Before  json.RawMessage `json:"before,omitempty"`
+	Base    json.RawMessage `json:"base,omitempty"`
+	Pending json.RawMessage `json:"pending,omitempty"`
+	Profile string          `json:"profile"`
+}
+
+// Records reads the records of the store at a target, and whether there are any. A file that
+// does not read as records of that target counts as none, which is safe: without a record nothing
+// a store holds is replaced without a yes.
+func (s Store) Records(target string) (StoreRecords, bool, error) {
+	records, ok, err := s.readRecords(s.recordsPath(target))
+	if err != nil || !ok || records.Target != target {
+		return StoreRecords{}, false, err
+	}
+	return records, true, nil
+}
+
+// SaveRecords replaces the records of the store at their target, through a temporary file
+// renamed into place with mode 600. A store without records and without a mark has no file.
+func (s Store) SaveRecords(records StoreRecords) error {
+	path := s.recordsPath(records.Target)
+	if len(records.Records) == 0 && !records.Secret && records.MovedTo == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		return nil
 	}
-	if err := WriteFile(s.basePath(name), []byte(text)); err != nil || secret {
+	data, err := json.Marshal(records)
+	if err != nil {
 		return err
 	}
-	if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	return WriteFile(path, data)
+}
+
+// AllRecords lists the records of every store that has any. A record file that cannot be read is
+// left out and named in the error, beside the records of every other store.
+func (s Store) AllRecords() ([]StoreRecords, error) {
+	dir := filepath.Join(s.dir, "records")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
 	}
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	var all []StoreRecords
+	var failed []error
+	for _, e := range entries {
+		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
+		records, ok, err := s.readRecords(filepath.Join(dir, e.Name()))
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if ok && e.Name() == recordsName(records.Target) {
+			all = append(all, records)
+		}
+	}
+	return all, errors.Join(failed...)
 }
 
-// BaseHeldSecret says whether the stored base of a generated file used a secret value.
-func (s Store) BaseHeldSecret(name string) bool {
-	_, err := os.Stat(s.secretPath(name))
-	return err == nil
+func (s Store) readRecords(path string) (StoreRecords, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return StoreRecords{}, false, nil
+	}
+	if err != nil {
+		return StoreRecords{}, false, err
+	}
+	var records StoreRecords
+	if err := json.Unmarshal(data, &records); err != nil || records.Target == "" {
+		return StoreRecords{}, false, nil //nolint:nilerr // Records that do not read count as none.
+	}
+	return records, true, nil
 }
 
-func (s Store) basePath(name string) string {
-	return filepath.Join(s.dir, "bases", name)
+func (s Store) recordsPath(target string) string {
+	return filepath.Join(s.dir, "records", recordsName(target))
 }
 
-func (s Store) secretPath(name string) string {
-	return filepath.Join(s.dir, "secret-bases", name)
+// recordsName names the records file of a target from the target alone, so adding or removing
+// another target never moves a store's records.
+func recordsName(target string) string {
+	sum := sha256.Sum256([]byte(target))
+	return hex.EncodeToString(sum[:16])
 }
 
 // WriteFile replaces a file atomically: it writes a temporary file beside it and renames that
@@ -492,9 +622,30 @@ func WriteFile(path string, data []byte) error {
 }
 
 // ReplaceFile is WriteFile for a file that is the owner's: one that is replaced keeps its mode,
-// so a script stays executable, and a new one gets 0600.
+// so a script stays executable, and a new one gets 0600, or 0700 when it replaces a link to a
+// script.
 func ReplaceFile(path string, data []byte) error {
 	return write(path, data, true)
+}
+
+// replacedMode is the mode a new file at path takes from the file it replaces, and false when
+// nothing is there to take it from. A link it replaces gives 0600 and the owner's execute bit of
+// the file it reached: a value the new file holds must not take a readable repo file's mode, and
+// a script must still run.
+func replacedMode(path string) (os.FileMode, bool) {
+	info, err := os.Lstat(path)
+	switch {
+	case err != nil:
+		return 0, false
+	case info.Mode().IsRegular():
+		return info.Mode().Perm(), true
+	case info.Mode()&os.ModeSymlink != 0:
+		reached, err := os.Stat(path)
+		if err == nil && reached.Mode().IsRegular() {
+			return 0o600 | reached.Mode().Perm()&0o100, true
+		}
+	}
+	return 0, false
 }
 
 func write(path string, data []byte, keepMode bool) error {
@@ -506,8 +657,11 @@ func write(path string, data []byte, keepMode bool) error {
 		return err
 	}
 	_, writeErr := temp.Write(data)
-	if info, err := os.Lstat(path); keepMode && writeErr == nil && err == nil && info.Mode().IsRegular() {
-		writeErr = temp.Chmod(info.Mode().Perm())
+	if mode, ok := replacedMode(path); keepMode && writeErr == nil && ok {
+		writeErr = temp.Chmod(mode)
+	}
+	if writeErr == nil {
+		writeErr = temp.Sync()
 	}
 	closeErr := temp.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {

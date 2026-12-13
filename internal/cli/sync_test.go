@@ -16,19 +16,14 @@ import (
 	"github.com/Aquitano/aqt-rig/internal/sync"
 )
 
-// committed makes the fixture's repo a git checkout with one commit and no remote, with
-// signing required but impossible.
+// committed makes the fixture's repo a git checkout with one commit and no remote.
 func (f *fixture) committed() {
 	f.t.Helper()
-	config := filepath.Join(f.t.TempDir(), "gitconfig")
-	f.write(filepath.Dir(config), "gitconfig", "[user]\n name = t\n email = t@example.test\n[core]\n autocrlf = false\n[commit]\n gpgsign = true\n[gpg]\n program = false\n")
-	f.t.Setenv("GIT_CONFIG_GLOBAL", config)
-	f.t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	f.write(f.repo, ".gitignore", "out/\n.rig/\n")
 	for _, args := range [][]string{
 		{"init", "-q", "-b", "main"},
 		{"add", "-A"},
-		{"-c", "commit.gpgsign=false", "commit", "-qm", "base"},
+		{"commit", "-qm", "base"},
 	} {
 		f.git(f.repo, args...)
 	}
@@ -45,14 +40,16 @@ func (f *fixture) withRemote() string {
 	return remote
 }
 
+// git runs git in dir for the test, whose own commits are not signed.
 func (f *fixture) git(dir string, args ...string) {
 	f.t.Helper()
-	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...).CombinedOutput(); err != nil {
 		f.t.Fatalf("git %v: %v %s", args, err, out)
 	}
 }
 
 func TestSyncAndStatusFromTheCommandLine(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.withRemote()
 	repo := []string{"--repo", f.repo}
@@ -70,10 +67,6 @@ func TestSyncAndStatusFromTheCommandLine(t *testing.T) {
 	if _, err := os.Stat(state.Open(f.home).Dir()); err == nil {
 		t.Error("status wrote the state folder")
 	}
-	if out := run(0, "status", "--brief"); out != "" {
-		t.Errorf("--brief with nothing to say printed %q", out)
-	}
-	run(2, "status", "--brief", "--json")
 
 	run(0, "sync")
 	if out := run(0, "status"); !strings.Contains(out, "sync      ok, just now") {
@@ -92,7 +85,7 @@ func TestSyncAndStatusFromTheCommandLine(t *testing.T) {
 	if err := json.Unmarshal([]byte(run(0, "status", "--json")), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.SchemaVersion != 1 || s.Sync.State != "ok" || s.Repo.Path != f.repo || len(s.Repo.Head) != 40 {
+	if s.SchemaVersion != status.SchemaVersion || s.Sync.State != "ok" || s.Repo.Path != f.repo || len(s.Repo.Head) != 40 {
 		t.Errorf("status --json: %+v", s)
 	}
 
@@ -120,9 +113,6 @@ func TestSyncAndStatusFromTheCommandLine(t *testing.T) {
 
 	f.git(f.repo, "checkout", "-q", "-b", "wip")
 	run(3, "sync")
-	if out := run(0, "status", "--brief"); !strings.HasPrefix(out, "aqt-rig: sync stopped, blocked: the checkout is on wip") {
-		t.Errorf("--brief after a blocked sync: %q", out)
-	}
 	if out := run(0, "status", "--json"); !strings.Contains(out, `"state": "blocked"`) || strings.Contains(out, "aqt-rig ") {
 		t.Errorf("status --json after a blocked sync holds a command or the wrong state:\n%s", out)
 	}
@@ -133,6 +123,7 @@ func TestSyncAndStatusFromTheCommandLine(t *testing.T) {
 }
 
 func TestALocalOnlyRepoSyncsOKAndStatusDoesNotWarn(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.committed()
 	repo := []string{"--repo", f.repo}
@@ -160,12 +151,10 @@ func TestALocalOnlyRepoSyncsOKAndStatusDoesNotWarn(t *testing.T) {
 	if !s.Repo.LocalOnly || s.Sync.State != state.SyncOK {
 		t.Errorf("status --json of a local-only repo: %+v %+v", s.Repo, s.Sync)
 	}
-	if out := run(0, "status", "--brief"); out != "" {
-		t.Errorf("--brief warns about a local-only repo: %q", out)
-	}
 }
 
 func TestTheTimersSyncUpgradesOnlyWhenAnUpgradeIsDue(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.withRemote()
 	f.machine = newFakeMachine()
@@ -205,8 +194,10 @@ func TestTheTimersSyncUpgradesOnlyWhenAnUpgradeIsDue(t *testing.T) {
 }
 
 // Without a remembered profile, sync chooses the default only when it applies, so profiles that
-// do not load, as with a rig.ts that does not build, stop only the apply.
+// do not load, as with a rig.ts that does not build, stop only the apply, which is the error the
+// run ends with.
 func TestSyncWithoutARememberedProfileRunsUpToItsApply(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	if err := os.RemoveAll(f.repo); err != nil {
 		t.Fatal(err)
@@ -214,24 +205,69 @@ func TestSyncWithoutARememberedProfileRunsUpToItsApply(t *testing.T) {
 	f.expect(0, "new", f.repo)
 	f.writeIn(f.repo, "rig.ts", "throw new Error(\"not yet\");\n"+mustRead(t, filepath.Join(f.repo, "rig.ts")))
 	f.committed()
-	out := f.expect(0, "--repo", f.repo, "sync")
-	if !strings.Contains(out, "the repo is local only") || !strings.Contains(out, ".rig/rig.lock.yaml is stale and could not be built here") {
+	out := f.expect(1, "--repo", f.repo, "sync")
+	if !strings.Contains(out, "the repo is local only") || !strings.Contains(out+f.err.String(), "rig.ts:1: does not build: could not run rig.ts: Error: not yet at rig.ts:1:7") {
 		t.Errorf("sync:\n%s%s", out, f.err.String())
 	}
 }
 
-func TestSyncAppliesNoProfileWhenTheRememberedOneCannotBeRead(t *testing.T) {
+// A file a call marks with sync: true that waits for its quiet period is counted as such, not as
+// a file of an own skill.
+func TestStatusNamesAMarkedFileThatWaitsForItsQuietPeriod(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
-	if err := os.RemoveAll(f.repo); err != nil {
-		t.Fatal(err)
-	}
-	f.expect(0, "new", f.repo)
+	f.write(f.repo, "base/zshrc", "alias a=b\n")
+	f.write(f.repo, "base/rig.ts", `import { type Machine } from "aqt-rig";
+
+export function base(m: Machine) {
+  m.link("~/.zshrc", "base/zshrc", { sync: true });
+}
+`)
+	f.expect(0, "--repo", f.repo, "validate")
 	f.committed()
-	if err := os.Mkdir(filepath.Join(f.repo, "profile.local"), 0o755); err != nil {
+	f.write(f.repo, "base/zshrc", "alias a=c\n")
+	out := f.expect(0, "--repo", f.repo, "status")
+	if !strings.Contains(out, "1 file marked sync: true and changed within the quiet period") || strings.Contains(out, "own skills") {
+		t.Errorf("status:\n%s", out)
+	}
+}
+
+func TestATimersSyncHeldByThePinRunsNoUpgradeAndExits3(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write(f.repo, "rig.yaml", "rig: \"0.7.0\"\n")
+	f.withRemote()
+	f.machine = newFakeMachine()
+	f.expect(3, "--repo", f.repo, "sync", "--scheduled")
+	if slices.Contains(f.machine.ran, "mise upgrade --yes") || !strings.Contains(f.out.String(), "mise use -g github:Aquitano/aqt-rig@0.7.0") {
+		t.Errorf("a held sync upgraded, or said nothing about installing 0.7.0:\n%s", f.out.String())
+	}
+	var s status.Status
+	if err := json.Unmarshal([]byte(f.expect(0, "--repo", f.repo, "status", "--json")), &s); err != nil {
 		t.Fatal(err)
 	}
-	out := f.expect(1, "--repo", f.repo, "sync") + f.err.String()
-	if !strings.Contains(out, "the repo is local only") || !strings.Contains(out, "profile.local") || strings.Contains(out, "profile  ") {
-		t.Errorf("sync:\n%s", out)
+	if s.Sync.State != state.SyncBlocked || s.Sync.Reason.Code != state.ReasonRigVersion || strings.Contains(s.Sync.Reason.Message+s.Sync.Hint, "aqt-rig ") {
+		t.Errorf("status --json after the held sync: %+v", s.Sync)
+	}
+	codes := make([]status.FindingCode, len(s.Health.Findings))
+	for i, finding := range s.Health.Findings {
+		codes[i] = finding.Code
+	}
+	if !slices.Contains(codes, status.RigVersionHeld) || slices.Contains(codes, status.SyncStopped) {
+		t.Errorf("health after the held sync: %v", codes)
+	}
+}
+
+func TestATimersSyncThatStopsBeforeItReadsThePinUpgradesNothing(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.write(f.repo, "rig.yaml", "rig: \"0.7.0\"\n")
+	if err := os.RemoveAll(f.withRemote()); err != nil {
+		t.Fatal(err)
+	}
+	f.machine = newFakeMachine()
+	f.run("--repo", f.repo, "sync", "--scheduled")
+	if slices.Contains(f.machine.ran, "mise upgrade --yes") || strings.Contains(f.out.String(), "pins release 0.7.0") {
+		t.Errorf("a sync that stopped before the pin upgraded, or got to the pin:\n%s", f.out.String())
 	}
 }

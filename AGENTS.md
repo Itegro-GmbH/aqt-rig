@@ -7,8 +7,10 @@ A Go command-line tool that makes a machine match a private config repository an
 Tools are pinned in `mise.toml`. Run them through mise so the versions match CI.
 
 ```sh
-mise run check   # lint, then every test: what CI runs
+mise run check   # lint, every test with AQT_RIG_TEST_NODE and AQT_RIG_TEST_TSC on, and go vet for Windows and macOS: what CI runs
 mise run test
+mise run sim     # run the numbered sync and apply scenarios without the test cache
+mise exec -- go test -count=1 -v -run "^Test_s11_" ./internal/sync   # one scenario
 mise run lint
 mise run fmt
 mise run release-check   # goreleaser check, then a snapshot build of every archive into dist/
@@ -21,17 +23,20 @@ A change is ready when `mise run check` passes.
 ```
 cmd/aqt-rig        main: parses nothing, calls internal/cli, exits with its code
 internal/cli       commands, flags, output for people and for --json
-internal/config    profiles and modules from the lock file, rig.yaml, machine.yaml, which skills are own
-internal/rigts     runs rig.ts in the engine built into aqt-rig and writes .rig/rig.lock.yaml
-internal/template  the template syntax of the config repo
+internal/config    profiles and modules from what rig.ts built, rig.yaml, machine.yaml, which skills are own
+internal/rigts     runs rig.ts in the engine built into aqt-rig and writes .rig/aqt-rig.ts
 internal/values    per-machine values and which of them are secret
+internal/secrets   Varlock, which reads the values, and the download of the pinned tools aqt-rig runs
 internal/steps     install steps: a check, and a command that runs when the check fails
 internal/links     links from the home folder into the repo, and cleanup of dead ones
 internal/skills    which skill is linked into which agent, and why not
-internal/generated generated files: base, live file, template, and the merge between them
+internal/generated generated files: base, live file, what the profile wants, and the merge between them
+internal/doc       JSON and TOML files read into one tree and edited key by key, INI and git config written whole
+internal/engine    the one rule that decides every write and give-back, and the run that saves its records
 internal/state     what aqt-rig remembers per machine
 internal/apply     the apply run that the CLI and sync share
 internal/git       running git without prompts and with a timeout
+internal/hook      the pre-push hook of the clone, and the check it runs on a push
 internal/sync      the sync rules
 internal/status    collecting the status and rendering it
 internal/upgrade   package upgrades
@@ -42,16 +47,16 @@ internal/command   starting programs: the tool path, a deadline that ends the wh
 internal/lock      one run at a time
 internal/validate  reading the whole config and listing every problem in it
 internal/names     lists of names for people: a few, then how many more
-internal/rigtest   for tests: a config repo's rig.ts and modules from Go data, with the lock file a build would write
-sim/sim.py         the Python model the sync and apply rules were proven on
-examples/config-repo  the example config repo that aqt-rig new writes out; config and cli tests load it
+internal/rigtest   for tests: a config repo's rig.ts and modules from Go data, and what running them would give
+examples/config-repo  the example repo for aqt-rig new, including the agents module that module add copies
+hub                Argus, the optional standalone dashboard, server and submitter CLI
 skills/aqt-rig     the skill that teaches a coding agent to operate aqt-rig
 ```
 
 ## Rules
 
 - The design decides behaviour. When code and `docs/spec.md` disagree, one of them is wrong: fix it or say so, never work around it.
-- Every scenario in `sim/sim.py` has a Go test with the same name that runs against real git in a temporary folder.
+- Keep the `Test_sNN_<name>` names of the sync and apply scenarios so `mise run sim` runs them.
 - Errors are values. Wrap them with `%w` and the operation that failed. No panics outside tests.
 - A closed set of states is a named type with constants, switched exhaustively. The `exhaustive` linter checks it.
 - Commands write to the `io.Writer` they are given and return an exit code. Only `main` exits.
@@ -61,3 +66,4 @@ skills/aqt-rig     the skill that teaches a coding agent to operate aqt-rig
 - Comments are rare. Write one only where a careful reader would otherwise change the code wrongly.
 - Paths work on Windows, macOS and Linux. Tests run on all three in CI.
 - Commits follow Conventional Commits, one logical change each.
+- A release that breaks a repo, the JSON output or the report gets `docs/releases/<tag>.md`: what breaks and the steps to upgrade. The release workflow puts it above the changelog.

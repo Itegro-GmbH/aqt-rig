@@ -16,6 +16,7 @@ import (
 // Rig is the repo-wide rig.yaml: the settings aqt-rig reads before or without a build of rig.ts.
 // Every key is optional.
 type Rig struct {
+	Pin     Pin
 	Hooks   HookSettings
 	Sync    SyncSettings
 	Upgrade UpgradeSettings
@@ -92,7 +93,7 @@ func DefaultRig() Rig {
 const rigFile = "rig.yaml"
 
 // rigKeys are the keys rig.yaml may hold.
-var rigKeys = []string{"hooks", "sync", "upgrade", "skills"}
+var rigKeys = []string{"rig", "hooks", "sync", "upgrade", "skills"}
 
 // movedToEntry are keys an earlier rig.yaml held, and where each belongs now.
 var movedToEntry = map[string]string{
@@ -103,12 +104,12 @@ var movedToEntry = map[string]string{
 }
 
 // LoadRig reads the settings in rig.yaml at the repo root, filling in the default for each
-// missing key.
+// missing key. With problems it returns what it read besides them, as ParseRig does.
 func LoadRig(repo string) (Rig, error) {
 	var list Errors
 	rig := readRig(repo, &list)
 	if len(list) > 0 {
-		return Rig{}, list.InRepo(repo)
+		return rig, list.InRepo(repo)
 	}
 	return rig, nil
 }
@@ -151,7 +152,7 @@ func rigFrom(node *yaml.Node, p problems) Rig {
 	top := p.mapping(node, slices.Concat(rigKeys, slices.Collect(maps.Keys(movedToEntry)))...)
 	for _, e := range p.in("skills").pairs(top["skills"]) {
 		if e.key != "source" {
-			p.in("skills").in(e.key).add(e.keyNode, "belongs in %s now: write it in rig({ skills }); rig.yaml holds only skills.source", EntryFile)
+			p.in("skills").in(e.key).add(e.keyNode, "belongs in %s now: call m.skills(dir, { only, exclude, requires }) in each profile that links them; rig.yaml holds only skills.source", EntryFile)
 		}
 	}
 	if source, ok := p.in("skills").in("source").text(lookupOrNil(top["skills"], "source")); ok {
@@ -163,9 +164,37 @@ func rigFrom(node *yaml.Node, p problems) Rig {
 			p.in("hooks").in("pre-push").add(node, "%s is neither true nor false", node.Value)
 		}
 	}
+	rig.Pin = readPin(p.in("rig"), top["rig"])
 	readSync(p.in("sync"), top["sync"], &rig.Sync)
 	readUpgrade(p.in("upgrade"), top["upgrade"], &rig.Upgrade)
 	return rig
+}
+
+// readPin keeps a value this release cannot read as the pin, beside its problem, since a newer
+// release may have written it.
+func readPin(p problems, node *yaml.Node) Pin {
+	switch {
+	case node == nil:
+		return ""
+	case absent(node):
+		p.add(node, "needs a release, such as 0.6.1")
+		return ""
+	case node.Kind != yaml.ScalarNode:
+		p.add(node, "needs one release, such as 0.6.1")
+		written, err := yaml.Marshal(node)
+		if err != nil {
+			return Pin(node.ShortTag())
+		}
+		return Pin(strings.TrimSpace(string(written)))
+	}
+	text, ok := p.text(node)
+	if !ok {
+		return ""
+	}
+	if _, err := ParsePin(text); err != nil {
+		p.add(node, "%v", err)
+	}
+	return Pin(text)
 }
 
 func readSync(p problems, node *yaml.Node, sync *SyncSettings) {
@@ -242,12 +271,4 @@ func ExpandHome(path, home string) string {
 		return filepath.Join(home, filepath.FromSlash(rest))
 	}
 	return path
-}
-
-func readIfExists(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
-	return string(data), err
 }

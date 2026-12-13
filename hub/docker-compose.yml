@@ -1,24 +1,33 @@
-# The aqt-rig hub for Coolify or any Docker host. Coolify fills the variables from its
-# environment settings; put the domain on the service "hub", port 8080.
 services:
   hub:
-    image: ghcr.io/itegro-gmbh/aqt-rig-hub:${HUB_IMAGE_TAG:-main}
+    image: ghcr.io/itegro-gmbh/aqt-rig-hub:${HUB_IMAGE_TAG:?Pin the Argus image}
     restart: unless-stopped
-    environment:
-      AQT_RIG_HUB_PUBLIC_URL: ${AQT_RIG_HUB_PUBLIC_URL}
-      AQT_RIG_HUB_CONFIG_REPO: ${AQT_RIG_HUB_CONFIG_REPO}
-      AQT_RIG_HUB_ACCESS_TEAM: ${AQT_RIG_HUB_ACCESS_TEAM}
-      AQT_RIG_HUB_ACCESS_AUD: ${AQT_RIG_HUB_ACCESS_AUD}
-      AQT_RIG_HUB_AQT_RIG_VERSION: ${AQT_RIG_HUB_AQT_RIG_VERSION:-0.3.1}
     expose:
       - "8080"
     volumes:
-      - hub-data:/data
+      - argus-data:/app/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  access:
+    image: ghcr.io/itegro-gmbh/aqt-rig-hub:${HUB_IMAGE_TAG:?Pin the Argus image}
+    restart: unless-stopped
+    network_mode: service:hub
+    depends_on:
+      hub:
+        condition: service_healthy
+        restart: true
+    command: ["/app/access"]
+    environment:
+      AQT_RIG_HUB_ACCESS_TEAM: ${AQT_RIG_HUB_ACCESS_TEAM:?Set the Access team}
+      AQT_RIG_HUB_ACCESS_AUD: ${AQT_RIG_HUB_ACCESS_AUD:?Set the Access audience}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     healthcheck:
-      test: ["CMD", "/aqt-rig-hub", "healthcheck"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1))"]
       interval: 30s
-      timeout: 6s
+      timeout: 5s
       retries: 3
-
 volumes:
-  hub-data:
+  argus-data:
