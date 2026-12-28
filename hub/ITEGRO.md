@@ -35,7 +35,7 @@ accepts a service token for the model API. Argus reads the model list through
 that application and receives call measurements from the observer plugin.
 
 1. Deploy CLIProxy from `ghcr.io/itegro-gmbh/cliproxy-argus`. It is the official
-   8.1.23 image with the observer at `/CLIProxyAPI/plugins/rig-hub.so`. Enable
+   8.1.40 image with the observer at `/CLIProxyAPI/plugins/rig-hub.so`. Enable
    `plugins` with the `rig-hub` entry. Set `RIG_HUB_URL` to the Argus origin and
    `RIG_HUB_OBSERVER_TOKEN_FILE` to a private file holding the observer token.
 2. Give Argus its own CLIProxy API key and its own Access service token, allowed

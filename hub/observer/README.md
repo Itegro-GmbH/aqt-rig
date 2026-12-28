@@ -1,6 +1,6 @@
 # Observe one CLIProxyAPI gateway
 
-Start with the [local pilot](../README.md#try-cliproxyapi-without-an-account) for a test without credentials. It runs the same native [usage plugin](https://help.router-for.me/plugin/usage-plugin) as the optional gateway. Both examples pin [CLIProxyAPI 8.1.23](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.23).
+Start with the [local pilot](../README.md#try-cliproxyapi-without-an-account) for a test without credentials. It runs the same native [usage plugin](https://help.router-for.me/plugin/usage-plugin) as the optional gateway. Both examples pin [CLIProxyAPI 8.1.40](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.40).
 
 ## Use your own provider on the Docker host
 
