@@ -33,7 +33,7 @@ From `hub` in the checkout, run the following command with Docker Compose.
 docker compose -f compose.pilot.yaml up --build
 ```
 
-Open [Router on the local pilot](http://127.0.0.1:8788/#router). The first build downloads the pinned CLIProxyAPI 8.1.23 release and checks its SHA-256. The Linux image supports amd64 and arm64. The pilot runs a real proxy with the Argus observer and a simulated provider inside one container. Only the dashboard port is published to the host, on loopback. It uses no existing login or provider key.
+Open [Router on the local pilot](http://127.0.0.1:8788/#router). The first build downloads the pinned CLIProxyAPI 8.1.40 release and checks its SHA-256. The Linux image supports amd64 and arm64. The pilot runs a real proxy with the Argus observer and a simulated provider inside one container. Only the dashboard port is published to the host, on loopback. It uses no existing login or provider key.
 
 Expect three calls. A Responses request and a streamed Chat Completions request succeed. A third request deliberately returns HTTP 400. Choose **Failed** to inspect it. Choose **Run pilot again** to repeat the sequence. The chart fills as calls arrive. The times measure this local test provider. Stop with Ctrl+C. The pilot keeps its data in memory and its temporary config in a RAM-backed folder.
 

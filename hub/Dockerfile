@@ -18,10 +18,10 @@ RUN go build -trimpath -buildmode=c-shared -ldflags="-s -w" -o /rig-hub.so .
 FROM observer AS proxy
 ARG TARGETARCH
 RUN case "$TARGETARCH" in \
-      amd64) name=amd64; checksum=29bf9f8e78220c627e3bb04e7a9cded00daa0286e7cbdd6fb590abbd1d01ebb2 ;; \
-      arm64) name=aarch64; checksum=69595e2bd2d9f96bf97ab0c62f6c17030df1ed39f249d7930212845561a8a2d8 ;; \
+      amd64) name=amd64; checksum=12f37b25f34401284bb98c6848a96abd817fe54c2df86f698b80ba0e4e485d62 ;; \
+      arm64) name=aarch64; checksum=024383924a96de212417c578734c7b293a310a34a586b6360958e31139d3d088 ;; \
       *) exit 1 ;; esac && \
-    curl -fsSL "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.23/CLIProxyAPI_8.1.23_linux_${name}.tar.gz" -o proxy.tar.gz && \
+    curl -fsSL "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.40/CLIProxyAPI_8.1.40_linux_${name}.tar.gz" -o proxy.tar.gz && \
     echo "$checksum  proxy.tar.gz" | sha256sum -c - && \
     tar -xf proxy.tar.gz cli-proxy-api LICENSE
 
@@ -61,6 +61,6 @@ FROM hub AS itegro
 COPY --from=access-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=access-build /access /app/access
 
-# Itegro's CLIProxy: the official 8.1.23 image, unchanged, plus the Argus observer plugin. The official image exists for amd64 only.
-FROM eceasy/cli-proxy-api:v8.1.23@sha256:e62a131cd2921c90d8fee43d75a7100ae3256446fe1ab38b54e0591159fe0cff AS cliproxy
+# Itegro's CLIProxy: the official 8.1.40 image, unchanged, plus the Argus observer plugin. The official image exists for amd64 only.
+FROM eceasy/cli-proxy-api:v8.1.40@sha256:700a7be55fe090f152c3fb3ddd94f5ce14474797534c9c611fdbc93e6993f915 AS cliproxy
 COPY --from=observer /rig-hub.so /CLIProxyAPI/plugins/rig-hub.so
